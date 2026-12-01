@@ -1,0 +1,4 @@
+# Kernels run from their ACO record (aco/<kernel>.osra) instead of the driver's compiler, one name a line.
+# Only kernels measured faster with ACO (sustained A/B, every resolution) belong here.
+# K input with views (1080p Q / DLAA / 1440p Q: -0.005 / -0.006 / -0.008 ms, same bits)
+hl_input_v

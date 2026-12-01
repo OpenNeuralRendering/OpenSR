@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// RX 7000 port check (gpu/tools/frag_sim.py): include/osr_frag.glsl's OSR_GFX11 moves on plain arrays laid out as RDNA3
+// lays out its fragments (pc.map: 16 r + c of every lane's A, B and accumulator element, as OpenRR's rr_probe layout
+// measured on an RX 7900 XTX), with the device's real subgroup shuffles; also on RDNA4's map with the copies the kernels
+// make without OSR_FRAG (control). M[r][c] = 16 r + c (+ 0.5 for the f32 accumulator).
+// out (f32): [0] CPB as stored by the map, [256] CPA (M^T expected), [512] ROWS8 (lane l element i at 8 l + i),
+// [768] ROWS8F, [1024] PUTB stored, [1280] PUTCF stored, [1536] BTOA (M^T expected)
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+layout(local_size_x = 32) in;
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer F { float v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer U { uint v[]; };
+layout(push_constant, scalar) uniform P { F o; U map; } pc;
+
+#ifndef NAB
+#define NAB 16
+#endif
+#define MA float16_t[NAB]
+#define MB float16_t[NAB]
+#define MH float16_t[8]
+#define MC float[8]
+// map: [0] A lane l element i at 16 l + i, [512] B, [1024] accumulator
+#define AT(base, i) pc.map.v[(base) + 16u * gl_SubgroupInvocationID + uint(i)]
+#ifdef OSR_GFX11
+#include "osr_frag.glsl"
+#else
+// RDNA4: what the kernels do without OSR_FRAG
+#define CPB(b, h) { for (int i_ = 0; i_ < 8; ++i_) b[i_] = h[i_]; }
+#define CPA(a, h) CPB(a, h)
+#define ROWS8(t, m) MH t = m;
+#define ROWS8F(t, m) MC t = m;
+#define PUTB(b, t) { for (int i_ = 0; i_ < 8; ++i_) b[i_] = t[i_]; }
+#define PUTCF(m, t) PUTB(m, t)
+#define BTOA(a, b) { for (int i_ = 0; i_ < NAB; ++i_) a[i_] = b[i_]; }
+#endif
+
+void main() {
+    uint l = gl_SubgroupInvocationID;
+    MH h;
+    MC f;
+    for (int i = 0; i < 8; ++i) h[i] = float16_t(AT(1024u, i)), f[i] = float(AT(1024u, i)) + 0.5;
+    { MB b; CPB(b, h) for (int i = 0; i < NAB; ++i) pc.o.v[AT(512u, i)] = float(b[i]); }
+    { MA a; CPA(a, h) for (int i = 0; i < NAB; ++i) pc.o.v[256u + AT(0u, i)] = float(a[i]); }
+    { ROWS8(t, h) for (int i = 0; i < 8; ++i) pc.o.v[512u + 8u * l + uint(i)] = float(t[i]); }
+    { ROWS8F(t, f) for (int i = 0; i < 8; ++i) pc.o.v[768u + 8u * l + uint(i)] = t[i]; }
+    float16_t t[8];
+    for (int i = 0; i < 8; ++i) t[i] = float16_t((8u * (l >> 4) + uint(i)) * 16u + (l & 15u));
+    { MB b; PUTB(b, t) for (int i = 0; i < NAB; ++i) pc.o.v[1024u + AT(512u, i)] = float(b[i]); }
+    float tf[8];
+    for (int i = 0; i < 8; ++i) tf[i] = float(t[i]) + 0.5;
+    { MC c; PUTCF(c, tf) for (int i = 0; i < 8; ++i) pc.o.v[1280u + AT(1024u, i)] = c[i]; }
+    { MB b; MA a; for (int i = 0; i < NAB; ++i) b[i] = float16_t(AT(512u, i)); BTOA(a, b) for (int i = 0; i < NAB; ++i) pc.o.v[1536u + AT(0u, i)] = float(a[i]); }
+}

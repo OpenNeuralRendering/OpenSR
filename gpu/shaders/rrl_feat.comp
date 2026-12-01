@@ -1,0 +1,371 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// RRLite enc0 front (presets L and M): MV dilation, the 20 per-pixel features and their dither, as the PTX of
+// rrlite_enc0_4x4_mvlo_hdr(_folded) computes them before the embedding / folded merge (ref-impl/rrlite/seq.py
+// features(), dilate(), dither(); operation order of the PTX, f32 with ftz, approximate ops as the GPU's).
+// One thread per feature-grid point (X, Y), X in [0, Wn + 2), Y in [0, Hn + 2): the PTX evaluates every window token,
+// tokens past the network edge included, at the render pixel mirrored directly into the render image, and dithers
+// with the unmirrored coordinate. Negative coordinates (window shift) equal grid point |X|, so the grid starts at 0.
+// Grid (ceil((Wn + 2) / 16), ceil((Hn + 2) / 16)), 16 x 16 threads.
+// Reads RrlFrame render, net, internal, down, jitter, prev_jitter, mv_scale, reset, frame_index, depth_inverted,
+// motion_gain, color, depth, mv, noise, expo_cur, expo_prev, mvd_prev, dsh, hid_prev.
+// Writes feat f16 [Hn + 2][Wn + 2][20] (row stride Wn + 2), and for render pixels mvd_cur / mve / mvn (f16x2,
+// internal px) and hidp (f16x4).
+// Features: 0-2 colour, 3-5 history at the dilated MV, 6-8 at the pixel MV, 9-11 at the eroded MV, 12-14 at the
+// jittered pixel + pixel MV, 15 motion, 16-19 hidden state (all log-encoded colours x exposure).
+// RRL_LDR (rrlite_enc0_4x4_*_ldr*): the same features without exposure and log encoding: colour clamped (32752,
+// NaN -> 0), history taps = the filtered DownsampledHistory texel as stored (no x 2.45, no decode), fallback the colour.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "rrl_common.glsl"
+#include "rrl_frame.glsl"
+#include "rrl_filter.glsl"
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer RU16 { uint16_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer RF32x2 { vec2 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer RU32x2 { uvec2 v[]; };
+
+// buffer access as a uniform 64-bit base + a zero-extended 32-bit byte offset (global_load / store saddr form, no
+// 64-bit address arithmetic per access; indices here are < 2^29)
+uint ld_u(uint64_t b, int i) { return RU32(b + uint64_t(uint(i) << 2u)).v[0]; }
+float ld_f(uint64_t b, int i) { return RF32(b + uint64_t(uint(i) << 2u)).v[0]; }
+vec2 ld_f2(uint64_t b, int i) { return RF32x2(b + uint64_t(uint(i) << 3u)).v[0]; }
+f16vec2 ld_h2(uint64_t b, int i) { return RF16x2(b + uint64_t(uint(i) << 2u)).v[0]; }
+f16vec4 ld_h4(uint64_t b, int i) { return RF16x4(b + uint64_t(uint(i) << 3u)).v[0]; }
+uint ld_u16(uint64_t b, int i) { return uint(RU16(b + uint64_t(uint(i) << 1u)).v[0]); }
+#ifdef VIN
+ivec2 g_corg, g_dorg, g_morg;
+#define COL_AT(px, py, pitch) f16vec4(texelFetch(rrl_views[0], ivec2(px, py) + g_corg, 0))
+#define DEP_AT(px, py, pitch) texelFetch(rrl_views[1], ivec2(px, py) + g_dorg, 0).x
+#define MV_AT(px, py, pitch) texelFetch(rrl_views[2], ivec2(px, py) + g_morg, 0).xy
+#else
+#define COL_AT(px, py, pitch) ld_h4(F.color, rowi(py, pitch, px))
+#define DEP_AT(px, py, pitch) ld_f(F.depth, rowi(py, pitch, px))
+#define MV_AT(px, py, pitch) ld_f2(F.mv, rowi(py, pitch, px))
+#endif
+// row index y w + x with both factors masked to 16 bits (sizes < 2^16): a 24-bit multiply instead of v_mul_lo_u32
+int rowi(int y, int w, int x) { return int(uint(y & 0xFFFF) * uint(w & 0xFFFF)) + x; }
+void st_h2(uint64_t b, int i, f16vec2 v) { RF16x2(b + uint64_t(uint(i) << 2u)).v[0] = v; }
+void st_h4(uint64_t b, int i, f16vec4 v) { RF16x4(b + uint64_t(uint(i) << 3u)).v[0] = v; }
+
+float div_rn(float a, float b) {      // a / b rounded to nearest (residual step)
+    precise float r = 1.0 / b;
+    precise float q0 = a * r;
+    precise float e = fma(-q0, b, a);
+    precise float q = fma(e, r, q0);
+    return q;
+}
+float dapprox(float a, float b) { precise float r = a * (1.0 / b); return r; }   // div.approx.ftz.f32
+
+const float L10 = 0.3010300099849701; // 0x3E9A209B, the PTX immediate (0.30102999 rounds to 0x3E9A209A)
+const float K036 = 0.36;              // 0x3EB851EC
+const float LG2_10 = 3.3219280242919922;
+
+float log_col(float v) {              // lg2(max(fma(v, 100, 1), 1e-4)) * 0.30103 * 0.36 (history taps)
+    precise float t = max(fma(v, 100.0, 1.0), 1e-4);
+    precise float l = log2(t) * L10;
+    precise float r = l * K036;
+    return r;
+}
+
+// ---- texel reads for the filtered fetches (rrl_filter.glsl)
+uint64_t g_dsh, g_hid, g_pmv;
+int g_wd, g_w;
+#ifdef FAST
+// FAST (OSR_RRL_FAST=1, bits free): the codes filtered as they are, scaled once after the (linear) filter
+vec4 fetch_dsh(ivec2 q) {
+    uint v = ld_u(g_dsh, rowi(q.y, g_wd, q.x));
+    return vec4(float(v & 1023u), float((v >> 10) & 1023u), float((v >> 20) & 1023u), 0.0);
+}
+vec4 fetch_hid(ivec2 q) {
+    uint v = ld_u(g_hid, rowi(q.y, g_w, q.x));
+    vec4 r;
+    for (int k = 0; k < 4; ++k) r[k] = max(float(int(v << (24 - 8 * k)) >> 24), -127.0);
+    return r;
+}
+#else
+vec4 fetch_dsh(ivec2 q) {
+    uint v = ld_u(g_dsh, rowi(q.y, g_wd, q.x));
+    return vec4(div_rn(float(v & 1023u), 1023.0), div_rn(float((v >> 10) & 1023u), 1023.0), div_rn(float((v >> 20) & 1023u), 1023.0), 0.0);
+}
+vec4 fetch_hid(ivec2 q) {
+    uint v = ld_u(g_hid, rowi(q.y, g_w, q.x));
+    vec4 r;
+    for (int k = 0; k < 4; ++k) r[k] = max(div_rn(float(int(v << (24 - 8 * k)) >> 24), 127.0), -1.0);
+    return r;
+}
+#endif
+uint raw_dsh(ivec2 q) { return ld_u(g_dsh, rowi(q.y, g_wd, q.x)); }
+uint raw_hid(ivec2 q) { return ld_u(g_hid, rowi(q.y, g_w, q.x)); }
+vec4 fetch_pmv(ivec2 q) { return vec4(vec2(ld_h2(g_pmv, rowi(q.y, g_w, q.x))), 0.0, 0.0); }
+
+vec2 pz(vec2 v) {                     // -0 -> +0 (bit operation: the compiler keeps it)
+    uvec2 b = floatBitsToUint(v);
+    return uintBitsToFloat(mix(b, uvec2(0u), equal(b & 0x7FFFFFFFu, uvec2(0u))));
+}
+
+void main() {
+    RrlFrame F = RRL_F;
+    const int w = F.render.x, h = F.render.y, Wn = F.net.x, Hn = F.net.y;
+    const int Wi = F.internal.x, Hi = F.internal.y;
+    const int X = int(gl_GlobalInvocationID.x), Y = int(gl_GlobalInvocationID.y);
+    if (X >= Wn + 2 || Y >= Hn + 2) return;
+    // X reaches Wn + 1: one mirror leaves the image when Wn + 1 > 2 w - 2 (w <= 17 or w = 33, the same for h); the
+    // clamp keeps those reads inside (a negative index read before the colour / depth buffer: device hung)
+    const int x = max(rrl_reflect(X, w), 0), y = max(rrl_reflect(Y, h), 0);
+    const bool inside = X < w && Y < h;
+    const bool reset = F.reset != 0;
+    const ivec2 PR = F.prev_render;     // hid_prev / mvd_prev size (dynamic resolution)
+    g_dsh = F.dsh, g_hid = F.hid_prev, g_pmv = F.mvd_prev, g_wd = F.down.x, g_w = PR.x;
+    // RrlFrame fields used after the first store, read here: a field read after a store through a buffer reference is
+    // reloaded per lane (the block may alias) and its address built in 64 bits; here they are scalar loads
+    const vec2 Fjit = F.jitter, Fpj = F.prev_jitter, Fmg = F.motion_gain;
+    const ivec2 Fdn = F.down;
+    const int Ffi = F.frame_index;
+#ifdef VIN
+    g_corg = F.corg, g_dorg = F.dorg, g_morg = F.morg;
+#endif
+    const uint64_t Fmvd = F.mvd_cur, Fmve = F.mve, Fmvn = F.mvn, Fhidp = F.hidp, Fnoise = F.noise, Ffeat = F.feat;
+
+#ifndef RRL_LDR
+    float e = RF32(F.expo_cur).v[0], ep = RF32(F.expo_prev).v[0];
+    if (e == 0.0) e = 1.0;
+    if (ep == 0.0) ep = 1.0;
+#endif
+    vec3 col = vec3(COL_AT(x, y, w).xyz);
+
+    float feat[20];
+#ifdef RRL_LDR
+    for (int k = 0; k < 3; ++k) {
+        float vc = col[k] > 32752.0 ? 32752.0 : col[k];
+        feat[k] = isnan(col[k]) ? 0.0 : vc;
+    }
+#else
+    // current colour: x exposure, clamp 32752 (PTX 0f46FFE000), NaN -> log 0
+    for (int k = 0; k < 3; ++k) {
+        precise float v = e * col[k];
+        bool ok = !isnan(v);
+        float vc = v > 32752.0 ? 32752.0 : v;
+        precise float t = ok ? fma(vc, 100.0, 1.0) : 1.0;
+        t = max(t, 1e-4);
+        precise float l = log2(t) * L10;
+        precise float r = l * K036;
+        feat[k] = r;
+    }
+#endif
+
+    vec2 m1, m3, m2;
+    if (F.mv_hi != 0) {
+        // rrlite_enc0_*_mvhi: MV texel floor((pixel + 0.5 - jitter) * output / render), clamped; scale internal / output
+        const ivec2 O = F.outsz;
+        precise vec2 q = (vec2(x, y) + 0.5 - Fjit) * vec2(div_rn(float(O.x), float(w)), div_rn(float(O.y), float(h)));
+        ivec2 qi = clamp(ivec2(floor(q)), ivec2(0), O - 1);
+        vec2 vh = pz(MV_AT(qi.x, qi.y, O.x));
+        precise vec2 a = vec2(div_rn(float(Wi), float(O.x)), div_rn(float(Hi), float(O.y))) * F.mv_scale * vh;
+        m1 = a, m2 = a, m3 = a;
+    } else {
+        // MV dilation over the clamped 3x3 (nearest = largest inverted depth, eroded = farthest), seq.dilate order
+        const float dsg = F.depth_inverted != 0 ? 1.0 : -1.0;
+        float best = dsg * DEP_AT(x, y, w), worst = best;
+        ivec2 pb = ivec2(x, y), pw = pb;
+        for (int dy = -1; dy <= 1; ++dy)
+            for (int dx = -1; dx <= 1; ++dx) {
+                ivec2 q = clamp(ivec2(x + dx, y + dy), ivec2(0), ivec2(w - 1, h - 1));
+                float v = dsg * DEP_AT(q.x, q.y, w);
+                if (v > best) best = v, pb = q;
+                if (v < worst) worst = v, pw = q;
+            }
+        const vec2 sc = vec2(div_rn(float(Wi), float(w)), div_rn(float(Hi), float(h))) * F.mv_scale;   // P+200 (MV scale)
+        {
+            // PTX: scale * (bias + mv) with bias 0, so -0 becomes +0
+            vec2 va = MV_AT(pb.x, pb.y, w);
+            vec2 vb = MV_AT(pw.x, pw.y, w);
+            vec2 vc = MV_AT(x, y, w);
+            va = pz(va), vb = pz(vb), vc = pz(vc);
+            precise vec2 a = sc * va;
+            precise vec2 b = sc * vb;
+            precise vec2 c = sc * vc;
+            m1 = a, m3 = b, m2 = c;
+        }
+    }
+    if (inside) {
+        st_h2(Fmvd, rowi(y, w, x), f16vec2(m1));
+        st_h2(Fmve, rowi(y, w, x), f16vec2(m3));
+        st_h2(Fmvn, rowi(y, w, x), f16vec2(m2));
+    }
+
+    // positions: P+192 internal / render, P+184 render / internal, P+64 1 / render
+    const vec2 s192 = vec2(div_rn(float(Wi), float(w)), div_rn(float(Hi), float(h)));
+    const vec2 s184 = vec2(div_rn(float(w), float(Wi)), div_rn(float(h), float(Hi)));
+    const vec2 inv = vec2(div_rn(1.0, float(w)), div_rn(1.0, float(h)));
+    precise vec2 pc = vec2(x, y) + 0.5;
+    precise vec2 uj = pc - Fjit;                  // f48, f49
+    precise vec2 f68 = uj * s192;
+
+    // motion term: |dilated MV - last frame's dilated MV at the reprojected position| in render px
+    float mot = 0.0;
+    {
+        precise vec2 f358 = uj + Fpj;
+        precise vec2 f362 = m1 * s184;
+        precise vec2 f364 = f358 + f362;
+        precise vec2 f368 = f364 * inv;
+        precise vec2 f55 = inv * vec2(w, h);
+        vec2 uv;
+        for (int k = 0; k < 2; ++k) uv[k] = f368[k] <= 0.0 ? 0.0 : (f368[k] >= f55[k] ? f55[k] : f368[k]);
+        vec4 pm;
+        RRL_BILINEAR(pm, fetch_pmv, uv, PR, false);
+        precise vec2 f379 = s184 * pm.xy;
+        precise vec2 f381 = f362 - f379;
+        precise float f383 = Fmg.x * 540.0;
+        float f58 = dapprox(f383, float(h));
+        precise float a = f58 * f381.x;
+        precise float b = f58 * f381.y;
+        precise float f59 = fma(a, a, b * b);
+        precise float nrm = f59 > 0.0 ? sqrt(f59) + 1.0 : 1.0;
+        precise float l = log2(nrm) * 0.69314718;     // 0x3F317218
+        precise float mt = Fmg.y * l;
+        mot = reset ? 0.0 : mt;
+    }
+
+    // history taps on DownsampledHistory (filtered, x 2.45, decoded with the last exposure); fallback: point colour
+    const vec2 dn = vec2(div_rn(0.5, float(Fdn.x)), div_rn(0.5, float(Fdn.y)));   // P+256
+    vec2 taps[4];
+    {
+        precise vec2 t0 = m1 + f68;
+        precise vec2 t1 = m2 + f68;
+        precise vec2 t2 = m3 + f68;
+        precise vec2 t3 = vec2(fma(pc.x, s192.x, m2.x), fma(pc.y, s192.y, m2.y));
+        taps[0] = t0, taps[1] = t1, taps[2] = t2, taps[3] = t3;
+    }
+    bool oob1 = true;
+#if defined(FAST) && !defined(RRL_LDR) && !RRL_BL_MODEL
+    // FAST, exposure unchanged (e == ep > 0): log_col(e (10^(v / 0.36) - 1) / (100 ep)) = v (0.30103 lg2(10) = 1), so a
+    // tap's feature is the clamped 2.45 x code, no exp2 / log2; outside, the colour's log (the same for the 4 taps)
+    if (e == ep && ep > 0.0) {
+        vec3 lcol;
+        for (int k = 0; k < 3; ++k) lcol[k] = log_col(e * col[k]);
+        for (int i = 0; i < 4; ++i) {
+            vec2 tp = taps[i];
+            bool oob = tp.x < 0.0 || tp.x > float(Wi) || tp.y < 0.0 || tp.y > float(Hi) || reset;
+            if (i == 0) oob1 = oob;
+            vec3 c = lcol;
+            if (!oob) {
+                precise vec2 uv = tp * dn;
+                vec4 hv;
+                RRL_BILINEAR(hv, fetch_dsh, uv, Fdn, false);
+                c = clamp(hv.xyz * (2.45 / 1023.0), vec3(1e-4), vec3(3.0)) * (L10 * LG2_10);
+            }
+            for (int k = 0; k < 3; ++k) feat[3 + 3 * i + k] = c[k];
+        }
+    } else
+#endif
+    for (int i = 0; i < 4; ++i) {
+        vec2 tp = taps[i];
+        bool oob = tp.x < 0.0 || tp.x > float(Wi) || tp.y < 0.0 || tp.y > float(Hi) || reset;
+        if (i == 0) oob1 = oob;
+        vec3 c = col;
+        if (!oob) {
+            precise vec2 uv = tp * dn;
+            vec4 hv;
+#if RRL_BL_MODEL
+            RRL_BILINEAR_U10(hv, raw_dsh, uv, Fdn, div_rn);
+#else
+            RRL_BILINEAR(hv, fetch_dsh, uv, Fdn, false);
+#ifdef FAST
+            hv *= 1.0 / 1023.0;
+#endif
+#endif
+#ifdef RRL_LDR
+            c = hv.xyz;
+#elif defined(FAST)
+            // FAST: the decode with the constants folded (2.45 x, clamp, (10^(v / 0.36) - 1) / (100 ep)), one multiply
+            // per division
+            const float r = 0.01 / ep;
+            for (int k = 0; k < 3; ++k) {
+                const float v = hv[k] * 2.45;
+                c[k] = ep > 0.0 ? (exp2(clamp(v, 1e-4, 3.0) * (LG2_10 / K036)) - 1.0) * r : v;
+            }
+#else
+            for (int k = 0; k < 3; ++k) {
+                precise float v = hv[k] * 2.45;
+                if (ep > 0.0) {
+                    v = v >= 3.0 ? 3.0 : v;
+                    v = v <= 1e-4 ? 1e-4 : v;
+                    float xx = dapprox(v, K036);
+                    precise float tt = xx * LG2_10;
+                    precise float ex = exp2(tt) - 1.0;
+                    v = dapprox(dapprox(ex, 100.0), ep);
+                }
+                c[k] = v;
+            }
+#endif
+        }
+        for (int k = 0; k < 3; ++k) {
+#ifdef RRL_LDR
+            feat[3 + 3 * i + k] = c[k];
+#else
+            precise float v = e * c[k];
+            feat[3 + 3 * i + k] = log_col(v);
+#endif
+        }
+    }
+    feat[15] = mot;
+
+    // hidden state at the dilated reprojection (tap 0) with last frame's jitter
+    vec4 hid = vec4(0.0);
+    if (!oob1) {
+        float jx = dapprox(Fpj.x, float(w)), jy = dapprox(Fpj.y, float(h));
+        precise float u0 = fma(taps[0].x, div_rn(1.0, float(Wi)), jx);
+        precise float v0 = fma(taps[0].y, div_rn(1.0, float(Hi)), jy);
+        precise vec2 uv = (vec2(u0, v0) * vec2(w, h)) * inv;
+#if RRL_BL_MODEL
+        RRL_BILINEAR_S8(hid, raw_hid, uv, PR, div_rn);
+#else
+        RRL_BILINEAR(hid, fetch_hid, uv, PR, false);
+#ifdef FAST
+        hid *= 1.0 / 127.0;
+#endif
+#endif
+    }
+    for (int k = 0; k < 4; ++k) feat[16 + k] = hid[k];
+    if (inside) st_h4(Fhidp, rowi(y, w, x), f16vec4(hid));
+
+    // clamp (NaN -> 0, > 1024 -> 1024; FAST: +-448), f16, dither with the noise LUT (row frame % 8, unmirrored coordinate)
+    uint nz = ld_u16(Fnoise, (Ffi & 7) * 256 + (Y & 15) * 16 + (X & 15)) >> 9;
+    // two features at a time as packed f16 pairs (the same IEEE roundings per half)
+    const uint nz2 = nz | (nz << 16);
+    uint ob[10];
+    for (int j = 0; j < 10; ++j) {
+        const vec2 v = vec2(feat[2 * j], feat[2 * j + 1]);
+#ifdef FAST   // clamp +-448 (the E4M3 range; the blocks then convert without a clamp or a NaN pass): the dithered E4M3
+              // code is the same as with the clamp after the dither, as 448 has three mantissa bits
+        const f16vec2 xh = f16vec2(mix(clamp(v, vec2(-448.0), vec2(448.0)), vec2(0.0), isnan(v)));
+#else
+        const f16vec2 xh = f16vec2(mix(min(v, vec2(1024.0)), vec2(0.0), isnan(v)));
+#endif
+        const uint mb = packFloat2x16(xh) & 0xFC00FC00u;
+        precise f16vec2 t = xh + unpackFloat2x16(mb | nz2);
+        precise f16vec2 r = t - unpackFloat2x16(mb);
+        ob[j] = packFloat2x16(r) & 0xFF80FF80u;
+    }
+#ifdef FEAT_E8
+    // The features as the E4M3 codes the first block makes of these f16 values (f32 -> E4M3 in pairs, rrl_block.comp stage_xf
+    // MFUSE 2): the values are within +-448 and finite (clamped above), 20 codes + 4 zero bytes = 24 bytes per point (8-byte
+    // aligned), 40 % fewer bytes than the f16 features for the block to read
+    const uint ix = uint(rowi(Y, Wn + 2, X));
+    const uint64_t ob0 = Ffeat + uint64_t((ix << 4) + (ix << 3));   // x 24 by shifts
+    uint cw[5];
+    for (int i = 0; i < 5; ++i) {
+        const fe4m3vec2 c0 = fe4m3vec2(unpackHalf2x16(ob[2 * i])), c1 = fe4m3vec2(unpackHalf2x16(ob[2 * i + 1]));
+        cw[i] = pack32(u16vec2(pack16(floate4m3BitsToUintEXT(c0)), pack16(floate4m3BitsToUintEXT(c1))));
+    }
+    RU32x2(ob0).v[0] = uvec2(cw[0], cw[1]);
+    RU32x2(ob0 + 8ul).v[0] = uvec2(cw[2], cw[3]);
+    RU32x2(ob0 + 16ul).v[0] = uvec2(cw[4], 0u);
+#else
+    // the 20 f16 of the point (40 bytes, 8-byte aligned) in five 8-byte stores
+    const uint ix = uint(rowi(Y, Wn + 2, X));
+    const uint64_t ob0 = Ffeat + uint64_t(((ix << 2) + ix) << 3);   // x 40 by shifts (no v_mul_lo_u32)
+    for (int j = 0; j < 5; ++j) RU32x2(ob0 + uint64_t(8 * j)).v[0] = uvec2(ob[2 * j], ob[2 * j + 1]);
+#endif
+}

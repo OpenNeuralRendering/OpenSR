@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// v1 reference kernel (FP32): windowed attention, one workgroup per (window, head), one thread per query.
+// qkv: padded grid, 3X channels per pixel (Q | K | V, head h at 32h). tab: [H][64][64] per head.
+// softcap (enc2..enc4, dec5..dec1): s = (q.k / sqrt(32) + tab) / ln 2, z = clamp(s, +-21.64),
+//   w = 2^(z + c3 z^3 + d), normalised by the row sum (no max subtraction; constants from the PTX).
+// linear (enc0, enc1, dec0): w = tab (positional weights, already normalised); Q and K unused.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "osr_common.glsl"
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform PC {
+    uint64_t qkv, tab, out_;
+    int pw, X, linear_, pad;
+} p;
+
+shared float ks[64][33];
+shared float vs[64][33];
+
+void main() {
+    int q = int(gl_LocalInvocationIndex), h = int(gl_WorkGroupID.z);
+    int wx = int(gl_WorkGroupID.x), wy = int(gl_WorkGroupID.y);
+    int pix = (8 * wy + q / 8) * p.pw + 8 * wx + q % 8;
+    Fa A = Fa(p.qkv);
+    int base = pix * 3 * p.X + 32 * h;
+    for (int d = 0; d < 32; ++d) {
+        ks[q][d] = A.v[base + p.X + d];
+        vs[q][d] = A.v[base + 2 * p.X + d];
+    }
+    barrier();
+    float qv[32];
+    for (int d = 0; d < 32; ++d) qv[d] = A.v[base + d];
+    Fa T = Fa(p.tab);
+    float wts[64];
+    float sum = 0.0;
+    const float CAP = 21.640625, C3 = float(uint16BitsToFloat16(uint16_t(0x91D5))), D = float(uint16BitsToFloat16(uint16_t(0xC50D)));
+    for (int k = 0; k < 64; ++k) {
+        float w;
+        float t = T.v[(h * 64 + q) * 64 + k];
+        if (p.linear_ != 0) {
+            w = t;
+        } else {
+            float s = 0.0;
+            for (int d = 0; d < 32; ++d) s += qv[d] * ks[k][d];
+            float z = clamp((s * inversesqrt(32.0) + t) * 1.4426950408889634, -CAP, CAP);
+            w = exp2(z + C3 * z * z * z + D);
+        }
+        wts[k] = w;
+        sum += w;
+    }
+    float inv = p.linear_ != 0 ? 1.0 : 1.0 / sum;
+    Fa O = Fa(p.out_);
+    for (int d = 0; d < 32; ++d) {
+        float o = 0.0;
+        for (int k = 0; k < 64; ++k) o += wts[k] * vs[k][d];
+        O.v[pix * p.X + 32 * h + d] = o * inv;
+    }
+}

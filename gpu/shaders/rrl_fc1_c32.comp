@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// RRLite L: the enc0 merge (rrl_fc.comp FC 1, KIN 32, NOUT 64) for FP8 with the RDNA4 cooperative matrix element order
+// (rrl_fc1_32_64_f8t, chosen at Create only when rrl_tlay_probe passes, as the rrl_blk*f8t kernels). 16 pixels per
+// subgroup, 2 subgroups per group. Same sums as rrl_fc.comp, transposed (TP): out^T = W A^T, weights as A, the E4M3
+// inputs as B straight from the tensor into the fragment (no LDS staging), bias column as the accumulator, one f16
+// rounding per k32, clamp +-f16(2 pi). The result goes from the accumulators to the arena tensor: lane = pixel l & 15,
+// logical channels 8 h + i (tile 0) and 16 + 8 h + i (tile 1), h = l >> 4 = stored positions 16 h .. 16 h + 15 of the
+// plane (one 16-byte store, no LDS pass).
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_float_e4m3 : require
+#define RRL_FP8 1
+#include "rrl_common.glsl"
+
+layout(local_size_x = 64) in;
+#define MC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define MH coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define MAA coopmat<floate4m3_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MBB coopmat<floate4m3_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define RM gl_CooperativeMatrixLayoutRowMajor
+#define CM gl_CooperativeMatrixLayoutColumnMajor
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer RE8 { floate4m3_t v[]; };
+#define KIN 32
+#define K (4 * KIN)
+#define N 64
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t in_, out_, wb;
+    int iw, ih;         // input tensor size
+    int ow, oh;         // output tensor size
+    int o_w, o_b;       // byte offsets of the matrix and the bias in wb
+    int fstride;
+    uint64_t wb8;       // E4M3 code of every blob half
+} p;
+
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer RU64 { uvec2 v[]; };
+
+void main() {
+    const uint wi = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    const int x0 = 16 * int(gl_WorkGroupID.x), y = 2 * int(gl_WorkGroupID.y) + int(wi);
+    const int nx = p.ow, ny = p.oh;
+    if (y >= ny) return;
+    // B fragments straight from the tensor (RDNA4 B order: lane = pixel l & 15, k = 8 h + i): tap kc, kk -> stored
+    // positions 16 kk + 8 h .. + 7 of pixel (2 x + (kc & 1), 2 y + (kc >> 1)); NaN codes 0x7f / 0xff -> 0
+    uvec2 raw[4][2];
+    {
+        const int x = min(x0 + int(lane & 15u), nx - 1);
+        [[unroll]] for (int kc = 0; kc < 4; ++kc) {
+            const int px = 2 * x + (kc & 1), py = 2 * y + (kc >> 1);
+            const uint64_t ba = p.in_ + uint64_t(uint(py * p.iw + px) * 32u + 8u * (lane >> 4));
+            [[unroll]] for (int kk = 0; kk < 2; ++kk) {
+                uvec2 q = RU64(ba + uint64_t(16 * kk)).v[0];
+                uvec2 t = q & 0x7F7F7F7Fu;
+                uvec2 m = ((t + 0x01010101u) & 0x80808080u) >> 7;
+                raw[kc][kk] = q & ~(m * 0xFFu);
+            }
+        }
+    }
+    RF16 W = RF16(p.wb);
+    const int ow_ = p.o_w / 2, ob_ = p.o_b / 2;
+    const int xo = x0 + int(lane & 15u), h = int(lane >> 4);
+    [[unroll]] for (int ch = 0; ch < 2; ++ch) {     // output plane ch: tiles 2 ch, 2 ch + 1
+        MH acc[2];
+        [[unroll]] for (int nl = 0; nl < 2; ++nl) {
+            const int nt = 2 * ch + nl;
+            coopMatLoad(acc[nl], W.v, ob_ + 16 * nt, 0, CM);
+            [[unroll]] for (int kc = 0; kc < K / 32; ++kc) {
+                MC r = MC(acc[nl]);
+                [[unroll]] for (int kk = 0; kk < 2; ++kk) {
+                    MAA a; MBB b;
+                    coopMatLoad(a, RE8(p.wb8).v, ow_ + (16 * nt) * K + 32 * kc + 16 * kk, K, RM);
+                    [[unroll]] for (int i = 0; i < 8; ++i) b[i] = uintBitsToFloate4m3EXT(uint8_t(raw[kc][kk][i >> 2] >> (8 * (i & 3))));
+                    r = coopMatMulAdd(a, b, r);
+                }
+                acc[nl] = MH(r);
+            }
+            const float16_t CL = float16_t(6.28125);
+            for (int i = 0; i < acc[nl].length(); ++i) acc[nl][i] = clamp(acc[nl][i], -CL, CL);
+        }
+        uvec4 q;   // finite (|x| <= 2 pi): one conversion of 4 values, as h_to_e4m3
+        [[unroll]] for (int k = 0; k < 4; ++k)
+            q[k] = pack32(floate4m3BitsToUintEXT(fe4m3vec4(f16vec4(acc[0][2 * k], acc[0][2 * k + 1], acc[1][2 * k], acc[1][2 * k + 1]))));
+        if (xo < nx) RU32x4(p.out_).v[(uint(ch) * uint(p.ow * p.oh * 32) + uint(y * p.ow + xo) * 32u) / 16u + uint(h)] = q;
+    }
+}

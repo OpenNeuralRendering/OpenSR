@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Element order of the 16x16 cooperative matrices used by the RRL_TLAY block variants (rrl_block.comp, TL): one
+// subgroup loads a matrix whose element (row, column) holds the code 16 row + column and writes, for each type, the
+// code of element i of lane l at out[256 t + 8 l + i]; out[2048 + t] = length(). The runtime (model_rrl.cpp
+// tlay_probe) accepts the variants only if every accumulator gives 16 (8 (l / 16) + i) + l % 16 and every A (row
+// major) / B (column major) gives 16 (l % 16) + 8 (l / 16) + i, all with 8 elements per lane.
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_float_e4m3 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_KHR_shader_subgroup_basic : require
+layout(local_size_x = 32) in;
+layout(buffer_reference, std430) buffer RU { uint v[]; };
+layout(push_constant, scalar) uniform PC { uint64_t out_; } p;
+shared float16_t mh[256];
+shared float mf[256];
+shared uint8_t m8[256];
+#define RM gl_CooperativeMatrixLayoutRowMajor
+#define CM gl_CooperativeMatrixLayoutColumnMajor
+#define PUT(t, m, val) { o.v[2048 + (t)] = uint(m.length()); for (int i = 0; i < m.length() && i < 8; ++i) o.v[256 * (t) + 8 * l + uint(i)] = (val); }
+
+void main() {
+    const uint l = gl_SubgroupInvocationID;
+    for (uint i = l; i < 256u; i += 32u) { mh[i] = float16_t(float(i)); mf[i] = float(i); m8[i] = uint8_t(i); }
+    barrier();
+    RU o = RU(p.out_);
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> ah; coopMatLoad(ah, mh, 0, 16, RM);
+    PUT(0, ah, uint(float(ah[i])))
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> af; coopMatLoad(af, mf, 0, 16, RM);
+    PUT(1, af, uint(af[i]))
+    coopmat<floate4m3_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> a8; coopMatLoad(a8, m8, 0, 16, RM);
+    PUT(2, a8, uint(floate4m3BitsToUintEXT(a8[i])))
+    coopmat<floate4m3_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> x8; coopMatLoad(x8, m8, 0, 16, RM);
+    PUT(3, x8, uint(floate4m3BitsToUintEXT(x8[i])))
+    coopmat<floate4m3_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> y8; coopMatLoad(y8, m8, 0, 16, CM);
+    PUT(4, y8, uint(floate4m3BitsToUintEXT(y8[i])))
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> xh; coopMatLoad(xh, mh, 0, 16, RM);
+    PUT(5, xh, uint(float(xh[i])))
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> yh; coopMatLoad(yh, mh, 0, 16, CM);
+    PUT(6, yh, uint(float(yh[i])))
+}

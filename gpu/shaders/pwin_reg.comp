@@ -1,0 +1,538 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// One PaddedWindow block (preset K) per 8x8 window for the C = 32 positional-only layers (enc0, dec0) with the
+// residual stream in registers: 2 waves (NB = 2 token blocks each; 4 with NB = 1), wave s owns window tokens
+// 16 NB s .. 16 NB s + 16 NB - 1 and every channel, so each weight tile it loads feeds NB products (C6-02; the decoder
+// stages and runs the up projection on 4 waves, then 2 go on). x1 is held transposed
+// (x1^T, channels x tokens), so each chained product takes the previous accumulator as its B operand straight from
+// registers (RDNA4: a 16x16 f32 accumulator rounded to f16 element by element is the B operand of the same matrix):
+// x1^T -> W1, h^T -> W2, x^T -> pdl head, with the weights as A operands.
+// The positional attention is linear, so sum_h Wo_h (P_h V_h)^T = sum_h (P_h U_h)^T with U_h = xn M_h^T and
+// M_h = Wo_h Wv_h (<layer>.wov, [head][C][C] f16, built by weights.cpp and passed as o_wo): U_h = xn M_h^T takes xn as A
+// operands normalised in registers, and U_h^T P_h^T accumulates straight into x1^T (no Wo product). Only U (every
+// token's) and the merge tile go through LDS; a wave stages, normalises and projects its own tokens.
+// Not bit for bit with pwin_block.comp (K-fast quality floor): the M_h products, the RMSNorm sums in lane order, the
+// enc0 embedding on WMMA, the pdl head on x rounded to f16.
+// Defines: C, H, MODE (0 plain, 1 enc0 embedding, 2 decoder up + skip with CIN), FUSE_MERGE + NOUT, FUSE_PDL, IN32,
+// VBUF (U buffers: 2 = by head parity, 1 = one, with a barrier at the end of each head).
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+#include "osr_common.glsl"
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly restrict buffer FaR { float v[]; };
+// NB token blocks of 16 per wave (C6-02: 2, two waves per window): each weight tile loaded once feeds NB products
+#ifndef NB
+#define NB 2
+#endif
+#define NW (4 / NB)
+// per-block temporaries as named variables (FORB): an array of accumulators started at MC(0.0) crashes the driver's
+// compiler (pipeline creation access violation)
+#if NB == 1
+#define FORB(X) X(0, r0)
+#elif NB == 2
+#define FORB(X) X(0, r0) X(1, r1)
+#else
+#error NB is 1 or 2
+#endif
+// the decoder's staging and up projection use four waves (UPW); past them only the NW compute waves go on, the others
+// just meet the head barriers
+#if MODE == 2
+#define UPW 4
+#else
+#define UPW NW
+#endif
+layout(local_size_x = 32 * UPW) in;
+
+#define X (32 * H)
+#define NT (C / 16)
+#define NTH (32 * UPW)
+#define MA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define MC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define MH coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define RM gl_CooperativeMatrixLayoutRowMajor
+#define CM gl_CooperativeMatrixLayoutColumnMajor
+#define FRAG_NSUB UPW
+#if MODE == 2
+#define FRAG_IX 1
+#endif
+#include "osr_frag.glsl"
+// TMK (RX 9000 set only, TM): the weight matrices read from a copy of the blob with each matrix tile-major (host wbt,
+// model_k.cpp): tile (r0, k0) of the matrix at byte offset mat (K columns) is 16 x 16 f16 = 512 contiguous bytes at element
+// TT, so a load touches 4 whole cache lines, not 16 rows of 32 bytes. FBK: the loads of a chain first, then a fence on the
+// buffer memory (wavefront scope, no instruction), so the LLPC cannot put each load right before its use
+#if defined(TM) && !OSR_FRAG
+#define TMK 1
+#define TT(mat, K, r0, k0) ((mat) / 2 + (((r0) >> 4) * ((K) >> 4) + ((k0) >> 4)) * 256)
+#define WT Ha(p.wbt).v
+#ifdef FBK
+#define FENCEK() subgroupMemoryBarrierBuffer()
+#else
+#define FENCEK()
+#endif
+#else
+#define TMK 0
+#endif
+
+layout(push_constant) uniform PC {
+    uint64_t in_, skip, out_, wb;
+    int w, h, sx, sy;
+    int o_qkv, o_wo, o_w1, o_w2;
+    int o_tab, o_bo, o_b1, o_b2;
+    int o_we, o_be, o_g1, o_g2;
+    uint64_t out2;
+    int o_wf, o_bf, o_wp, o_bp;
+#if TMK
+    uint64_t hob_, hxb_, wbt;
+#endif
+} p;
+
+// layouts of pwin_block.comp (f16 units): an as 16x16 tiles of 512 B; U column-major tiles VT; 16-row A operands AM
+#define AN(q, c) ((((q) >> 4) * 16 * C) + (((c) >> 4) * 256) + (((q) & 15) * 16) + ((c) & 15))
+#define VT(tb_, nt_) (int(tb_) * 512 + int(nt_) * 256)
+#define AM(m, k, ld) ((((k) >> 4) * 256) + (m) * 16 + ((k) & 15))
+
+#ifndef VBUF
+#define VBUF 2
+#endif
+// one f16 array: an (the tokens) at 0; past it the decoder's up tile; with C = 32, two heads and two U buffers (SWAP)
+// head 0's U in the upper buffer (past an: free once the up is done), head 1's over an (every wave holds its xn once it
+// passed head 0's barrier) and the merge tile in the upper buffer again (head 0's U is read before head 1's barrier):
+// no barrier before the heads or before the merge. Otherwise the U buffers from 0 once every wave holds its xn, the
+// merge tile over them after a barrier.
+#if VBUF == 2 && H == 2 && C == 32
+#define SWAP 1
+#else
+#define SWAP 0
+#endif
+#if MODE == 2
+#define XTRA (16 * CIN)
+#else
+#define XTRA 0
+#endif
+#define LN0 (64 * C + XTRA)
+#define LN (LN0 > VBUF * 2048 ? LN0 : VBUF * 2048)
+shared float16_t L[LN];
+
+void main() {
+    uint s = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    int wx = int(gl_WorkGroupID.x), wy = int(gl_WorkGroupID.y);
+    // 1. staging
+#if MODE == 2
+    // decoder up projection (pwin_block FUSE_UP: same products, order and roundings) + skip: the up tile spreads
+    // over every token, so this part is shared by the workgroup
+    {
+        uint tid = gl_LocalInvocationIndex;
+        int bx = 4 * wx - p.sx / 2, by = 4 * wy - p.sy / 2;
+        U4a LO8 = U4a(p.in_), SK8 = U4a(p.skip);
+        [[unroll]] for (int it = 0; it < (2 * CIN + NTH - 1) / NTH; ++it) {
+            uint i = (tid + uint(it * NTH)) % uint(2 * CIN);
+            int m = int(i) / (CIN / 8), k8 = int(i) % (CIN / 8);
+            int lx = reflect_i(bx + (m & 3), p.w / 2), ly = reflect_i(by + (m >> 2), p.h / 2);
+            uvec4 d = LO8.v[(ly * (p.w / 2) + lx) * (CIN / 8) + k8];
+            ST8(L, 64 * C + AM(m, 8 * k8, CIN), d);
+        }
+        [[unroll]] for (int it = 0; it < 8 * C / NTH; ++it) {
+            uint i = tid + uint(it * NTH);
+            int q = int(i) / (C / 8), c8 = int(i) % (C / 8);
+            int Xi = 8 * wx + (q & 7) - p.sx, Yi = 8 * wy + (q >> 3) - p.sy;
+            uvec4 d = SK8.v[(reflect_i(Yi, p.h) * p.w + reflect_i(Xi, p.w)) * (C / 8) + c8];
+            ST8(L, AN(q, 8 * c8), d);
+        }
+#if OSR_FRAG
+        FRAG_IX_FILL(tid, NTH)
+#endif
+        barrier();
+        Ha WU = Ha(p.wb);
+        Fa UB = Fa(p.wb + p.o_bf);
+        for (int n0 = 16 * int(s); n0 < 4 * C; n0 += 16 * UPW) {
+            float ub = UB.v[n0 + int(lane & 15u)];
+            MC r = MC(0.0);
+#if TMK
+            MB wb_[CIN / 16];
+            [[unroll]] for (int k = 0; k < CIN; k += 16) coopMatLoad(wb_[k / 16], WT, TT(p.o_wf, CIN, n0, k), 16, CM);
+            FENCEK();
+            [[unroll]] for (int k = 0; k < CIN; k += 16) {
+                MA a;
+                coopMatLoad(a, L, 64 * C + AM(0, k, CIN), 16, RM);
+                r = coopMatMulAdd(a, wb_[k / 16], r);
+            }
+#else
+            [[unroll]] for (int k = 0; k < CIN; k += 16) {
+                MA a;
+                MB b;
+                coopMatLoad(a, L, 64 * C + AM(0, k, CIN), 16, RM);
+                coopMatLoad(b, WU.v, p.o_wf / 2 + n0 * CIN + k, CIN, CM);
+                r = coopMatMulAdd(a, b, r);
+            }
+#endif
+            {   // A4-02: the elements straight off the accumulator (lane l: outputs n0 + (l & 15), low resolution pixels
+                // m = 8 (l >> 4) .. + 7), the same per element as pwin_block's staged loop; one lane per element
+                int n = n0 + int(lane & 15u), pos = n / C, c = n % C;
+                int q0 = 32 * int(lane >> 4) + 8 * (pos >> 1) + (pos & 1);
+#if OSR_FRAG
+                FRAG_IDX(ix)
+#endif
+                [[unroll]] for (int i = 0; i < 8; ++i) {
+#if OSR_FRAG   // the element's own row m (any layout)
+                    const int m = int(ix[i]) >> 4;
+                    int q = 32 * (m >> 3) + 8 * (pos >> 1) + (pos & 1) + 16 * ((m & 7) >> 2) + 2 * (m & 3);
+#else
+                    int q = q0 + 16 * (i >> 2) + 2 * (i & 3);
+#endif
+                    float u = r[i] + ub;
+#ifndef IN32
+                    u = float(TOACT(u));
+#endif
+                    int x = AN(q, c);
+                    L[x] = float16_t(u + float(L[x]));
+                }
+            }
+        }
+        barrier();
+    }
+#if UPW > NW
+    if (s >= uint(NW)) {   // the same barriers as the compute waves (SWAP: one per head, none after the heads)
+#if !SWAP || VBUF != 2 || !defined(FUSE_PDL)
+#error the idle up waves assume SWAP, VBUF 2 and FUSE_PDL
+#endif
+        [[unroll]] for (int hh = 0; hh < H; ++hh) barrier();
+        return;
+    }
+#endif
+#elif MODE == 0
+    {   // the wave's 16 tokens, 8 channels (16 bytes) per load
+        U4a IN8 = U4a(p.in_);
+        [[unroll]] for (int it = 0; it < NB * C / 16; ++it) {
+            int i = int(lane) + 32 * it;
+            int q = 16 * NB * int(s) + i / (C / 8), c8 = i % (C / 8);
+            int Xi = 8 * wx + (q & 7) - p.sx, Yi = 8 * wy + (q >> 3) - p.sy;
+            uvec4 d = IN8.v[(reflect_i(Yi, p.h) * p.w + reflect_i(Xi, p.w)) * (C / 8) + c8];
+            ST8(L, AN(q, 8 * c8), d);
+        }
+        subgroupBarrier();
+    }
+#endif
+#if MODE == 1
+    // enc0 embedding on the wave's own tokens: e^T = relu(We x^T + be) with x^T straight from memory as the B operand
+    // (lane l: token l & 15, input channels 8 (l >> 4) .. + 7, one 16-byte load) and We (f16 in the DLL, enc0.weh passed
+    // as o_g1) as A operands; e^T is already in the x1^T accumulator layout: no LDS, no barrier
+#if C != 32
+#error the enc0 embedding assumes C = 32
+#endif
+    MC acc[NB * NT];
+    MA xa[NB * NT];
+    {
+        MB xin[NB];   // x^T (16 input channels x a block's tokens): lane l token l & 15, channels 8 (l >> 4) .. + 7
+        [[unroll]] for (int b = 0; b < NB; ++b) {
+            int q = 16 * (NB * int(s) + b) + int(lane & 15u);
+            int Xi = 8 * wx + (q & 7) - p.sx, Yi = 8 * wy + (q >> 3) - p.sy;
+            uvec4 d = U4a(p.in_).v[(reflect_i(Yi, p.h) * p.w + reflect_i(Xi, p.w)) * 2 + int(lane >> 4)];
+            uint dw[4] = uint[4](d.x, d.y, d.z, d.w);
+#if OSR_FRAG
+            float16_t t[8];
+            [[unroll]] for (int i = 0; i < 8; ++i) t[i] = unpackFloat2x16(dw[i >> 1])[i & 1];
+            PUTB(xin[b], t)
+#else
+            [[unroll]] for (int i = 0; i < 8; ++i) xin[b][i] = unpackFloat2x16(dw[i >> 1])[i & 1];
+#endif
+        }
+        float ss[NB];
+        MC e[NB * NT];
+        [[unroll]] for (int b = 0; b < NB; ++b) ss[b] = 0.0;
+        [[unroll]] for (int j = 0; j < NT; ++j) {
+            MA wh;
+            coopMatLoad(wh, Ha(p.wb).v, p.o_g1 / 2 + 16 * j * 16, 16, RM);
+            MC be, bo;
+            coopMatLoad(be, Fa(p.wb + p.o_be).v, 16 * j, 0, CM);
+            coopMatLoad(bo, Fa(p.wb + p.o_bo).v, 16 * j, 0, CM);
+            [[unroll]] for (int b = 0; b < NB; ++b) {
+                e[b * NT + j] = coopMatMulAdd(wh, xin[b], be);
+#if OSR_FRAG
+                for (int i = 0; i < e[b * NT + j].length(); ++i) e[b * NT + j][i] = float(float16_t(max(e[b * NT + j][i], 0.0)));
+                {   // the sum in the RDNA4 order (row order)
+                    ROWS8F(t, e[b * NT + j])
+                    [[unroll]] for (int i = 0; i < 8; ++i) ss[b] += t[i] * t[i];
+                }
+#else
+                for (int i = 0; i < e[b * NT + j].length(); ++i) {
+                    float v = float(float16_t(max(e[b * NT + j][i], 0.0)));
+                    e[b * NT + j][i] = v;
+                    ss[b] += v * v;
+                }
+#endif
+                acc[b * NT + j] = e[b * NT + j] + bo;
+            }
+        }
+        [[unroll]] for (int b = 0; b < NB; ++b) {
+            ss[b] += subgroupShuffleXor(ss[b], 16u);
+            float rs = inversesqrt(ss[b] / float(C));
+            // xn as A operands: lane l row (token) l & 15, the same channels as its accumulator elements
+            [[unroll]] for (int k = 0; k < NT; ++k) {
+#if OSR_FRAG
+                MH t;
+                for (int i = 0; i < t.length(); ++i) t[i] = float16_t(e[b * NT + k][i] * rs);
+                CPA(xa[b * NT + k], t)
+#else
+                for (int i = 0; i < xa[b * NT + k].length(); ++i) xa[b * NT + k][i] = float16_t(e[b * NT + k][i] * rs);
+#endif
+            }
+        }
+    }
+#else
+    // RMSNorm of the wave's tokens from the registers: lane l holds token 16 tb + (l & 15), channels 8 (l >> 4) .. + 7
+    // of each tile, lane l ^ 16 the rest; x1^T accumulators (channel tile j x a block's tokens) start as the input + bo
+    // (bias down the rows)
+    MC acc[NB * NT];
+    MA xa[NB * NT];
+    [[unroll]] for (int b = 0; b < NB; ++b) {
+        int tb = NB * int(s) + b;
+        float ss = 0.0;
+        [[unroll]] for (int j = 0; j < NT; ++j) {
+            MC bo;
+            coopMatLoad(bo, Fa(p.wb + p.o_bo).v, 16 * j, 0, CM);
+            MH t;
+            coopMatLoad(t, L, AN(16 * tb, 16 * j), 16, CM);
+            acc[b * NT + j] = MC(t) + bo;
+#if OSR_FRAG
+            ROWS8(tr, t)
+            [[unroll]] for (int i = 0; i < 8; ++i) ss += float(tr[i]) * float(tr[i]);
+#else
+            for (int i = 0; i < t.length(); ++i) ss += float(t[i]) * float(t[i]);
+#endif
+        }
+        ss += subgroupShuffleXor(ss, 16u);
+        float rs = inversesqrt(ss / float(C));
+        // xn as A operands: the block's tokens (lane l: token 16 tb + (l & 15), the row of its rs) times rs in
+        // registers, the same product and rounding per element
+        [[unroll]] for (int k = 0; k < NT; ++k) {
+            coopMatLoad(xa[b * NT + k], L, AN(16 * tb, 16 * k), 16, RM);
+            for (int i = 0; i < xa[b * NT + k].length(); ++i) xa[b * NT + k][i] = float16_t(float(xa[b * NT + k][i]) * rs);
+        }
+    }
+#endif
+#if !SWAP
+    barrier();   // every wave holds its tokens: the U buffers may go over an
+#endif
+
+    Ha W = Ha(p.wb);
+    [[unroll]] for (int hh = 0; hh < H; ++hh) {
+        const int vo = VBUF == 2 ? ((hh + SWAP) & 1) * 2048 : 0;
+        // U_h = xn M_h^T for the wave's tokens, stored column-major as the U^T tiles (one 16-byte store per lane)
+#if TMK
+        MB wv_[2][NT];
+        [[unroll]] for (int nt = 0; nt < 2; ++nt)
+            [[unroll]] for (int k = 0; k < NT; ++k) coopMatLoad(wv_[nt][k], WT, TT(p.o_wo, C, 32 * hh + 16 * nt, 16 * k), 16, CM);
+        FENCEK();
+#endif
+        [[unroll]] for (int nt = 0; nt < 2; ++nt) {
+#define D0(b, r) MC r = MC(0.0);
+#define U1(b, r) r = coopMatMulAdd(xa[b * NT + k], w, r);
+#define U2(b, r) coopMatStore(MH(r), L, vo + VT(NB * int(s) + b, nt), 16, CM);
+            FORB(D0)
+#if TMK
+            [[unroll]] for (int k = 0; k < NT; ++k) {
+                MB w = wv_[nt][k];
+                FORB(U1)
+            }
+#else
+            const int wv0 = p.o_wo / 2 + (32 * hh + 16 * nt) * C;
+            [[unroll]] for (int k = 0; k < NT; ++k) {
+                MB w;
+                coopMatLoad(w, W.v, wv0 + 16 * k, C, CM);
+                FORB(U1)
+            }
+#endif
+            FORB(U2)
+        }
+        barrier();
+        // x1^T += U_h^T P_h^T
+        [[unroll]] for (int nt = 0; nt < 2; ++nt)
+            [[unroll]] for (int k = 0; k < 4; ++k) {
+                MA a;
+                coopMatLoad(a, L, vo + VT(k, nt), 16, RM);
+                [[unroll]] for (int b = 0; b < NB; ++b) {
+                    MB pt;
+#if TMK
+                    coopMatLoad(pt, WT, TT(p.o_tab, 64, 64 * hh + 16 * (NB * int(s) + b), 16 * k), 16, CM);
+#else
+                    coopMatLoad(pt, Ha(p.wb + p.o_tab).v, hh * 4096 + (16 * (NB * int(s) + b)) * 64 + 16 * k, 64, CM);
+#endif
+                    acc[b * NT + nt] = coopMatMulAdd(a, pt, acc[b * NT + nt]);
+                }
+            }
+#if VBUF == 1
+        barrier();
+#endif
+    }
+
+    // MLP: x1 (f16) as B operands, acc += b2, then per chunk of 32 neurons h^T = gelu(W1 x1^T + b1) and acc += W2 h^T
+    MB xb[NB * NT];
+    [[unroll]] for (int j = 0; j < NT; ++j) {
+        MC b2;
+        coopMatLoad(b2, Fa(p.wb + p.o_b2).v, 16 * j, 0, CM);
+        [[unroll]] for (int b = 0; b < NB; ++b) {
+#if OSR_FRAG
+            CPB(xb[b * NT + j], MH(acc[b * NT + j]))
+#else
+            for (int i = 0; i < acc[b * NT + j].length(); ++i) xb[b * NT + j][i] = float16_t(acc[b * NT + j][i]);
+#endif
+            acc[b * NT + j] += b2;
+        }
+    }
+    [[unroll]] for (int n0 = 0; n0 < 4 * C; n0 += 32) {
+        MB hb[NB * 2];
+#if TMK
+        MA w1_[2][NT];
+        [[unroll]] for (int nt = 0; nt < 2; ++nt)
+            [[unroll]] for (int k = 0; k < NT; ++k) coopMatLoad(w1_[nt][k], WT, TT(p.o_w1, C, n0 + 16 * nt, 16 * k), 16, RM);
+        FENCEK();
+#endif
+        [[unroll]] for (int nt = 0; nt < 2; ++nt) {
+#define M1(b, r) r = coopMatMulAdd(a, xb[b * NT + k], r);
+#if OSR_FRAG
+#define M2(b, r) r = r + bt; { MH g_; for (int i = 0; i < g_.length(); ++i) g_[i] = float16_t(gelu_poly(r[i])); CPB(hb[b * 2 + nt], g_) }
+#else
+#define M2(b, r) r = r + bt; for (int i = 0; i < r.length(); ++i) hb[b * 2 + nt][i] = float16_t(gelu_poly(r[i]));
+#endif
+            FORB(D0)
+            [[unroll]] for (int k = 0; k < NT; ++k) {
+#if TMK
+                MA a = w1_[nt][k];
+#else
+                MA a;
+                coopMatLoad(a, W.v, p.o_w1 / 2 + (n0 + 16 * nt) * C + 16 * k, C, RM);
+#endif
+                FORB(M1)
+            }
+            MC bt;
+            coopMatLoad(bt, Fa(p.wb + p.o_b1).v, n0 + 16 * nt, 0, CM);
+            FORB(M2)
+        }
+#if TMK
+        MA w2_[NT][2];
+        [[unroll]] for (int j = 0; j < NT; ++j)
+            [[unroll]] for (int k = 0; k < 2; ++k) coopMatLoad(w2_[j][k], WT, TT(p.o_w2, 4 * C, 16 * j, n0 + 16 * k), 16, RM);
+        FENCEK();
+#endif
+        [[unroll]] for (int j = 0; j < NT; ++j)
+            [[unroll]] for (int k = 0; k < 2; ++k) {
+#if TMK
+                MA a = w2_[j][k];
+#else
+                MA a;
+                coopMatLoad(a, W.v, p.o_w2 / 2 + (16 * j) * (4 * C) + n0 + 16 * k, 4 * C, RM);
+#endif
+                [[unroll]] for (int b = 0; b < NB; ++b) acc[b * NT + j] = coopMatMulAdd(a, hb[b * 2 + k], acc[b * NT + j]);
+            }
+    }
+
+    // output straight from the accumulators: lane l holds token 16 tb + (l & 15), channels 16j + 8 (l >> 4) .. + 7
+#ifdef FUSE_PDL
+    {   // pdl head (48 rows of which 40 kept) on the wave's tokens, transposed: pdl^T = Wp x^T with x^T rounded to f16
+        // (fc.comp HILO adds the lo part); lane l then holds outputs n0 + 8 (l >> 4) .. + 7 of token q
+        MB xh[NB * NT];
+        [[unroll]] for (int b = 0; b < NB; ++b)
+            [[unroll]] for (int j = 0; j < NT; ++j)
+#if OSR_FRAG
+                CPB(xh[b * NT + j], MH(acc[b * NT + j]))
+#else
+                for (int i = 0; i < acc[b * NT + j].length(); ++i) xh[b * NT + j][i] = float16_t(acc[b * NT + j][i]);
+#endif
+        Ha WF = Ha(p.wb);
+        Fa PB = Fa(p.wb + p.o_bp);
+        [[unroll]] for (int n0 = 0; n0 < 48; n0 += 16) {
+#define P1(b, r) r = coopMatMulAdd(a, xh[b * NT + k], r);
+#if OSR_FRAG
+#define P2(b, r) { ROWS8F(t_, r) int q = 16 * (NB * int(s) + b) + int(lane & 15u);                 int Xi = 8 * wx + (q & 7) - p.sx, Yi = 8 * wy + (q >> 3) - p.sy;                 if (n < 40 && Xi >= 0 && Yi >= 0 && Xi < p.w && Yi < p.h)                     U4a(p.out2 + uint64_t(uint((Yi * p.w + Xi) * 40 + n) * 2u)).v[0] = PK8(t_[0] + PB.v[n], t_[1] + PB.v[n + 1],                         t_[2] + PB.v[n + 2], t_[3] + PB.v[n + 3], t_[4] + PB.v[n + 4], t_[5] + PB.v[n + 5], t_[6] + PB.v[n + 6], t_[7] + PB.v[n + 7]); }
+#else
+#define P2(b, r) { int q = 16 * (NB * int(s) + b) + int(lane & 15u);                 int Xi = 8 * wx + (q & 7) - p.sx, Yi = 8 * wy + (q >> 3) - p.sy;                 if (n < 40 && Xi >= 0 && Yi >= 0 && Xi < p.w && Yi < p.h)                     U4a(p.out2 + uint64_t(uint((Yi * p.w + Xi) * 40 + n) * 2u)).v[0] = PK8(r[0] + PB.v[n], r[1] + PB.v[n + 1],                         r[2] + PB.v[n + 2], r[3] + PB.v[n + 3], r[4] + PB.v[n + 4], r[5] + PB.v[n + 5], r[6] + PB.v[n + 6], r[7] + PB.v[n + 7]); }
+#endif
+            FORB(D0)
+#if TMK
+            MA wp_[NT];
+            [[unroll]] for (int k = 0; k < NT; ++k) coopMatLoad(wp_[k], WT, TT(p.o_wp, C, n0, 16 * k), 16, RM);
+            FENCEK();
+            [[unroll]] for (int k = 0; k < NT; ++k) {
+                MA a = wp_[k];
+                FORB(P1)
+            }
+#else
+            [[unroll]] for (int k = 0; k < NT; ++k) {
+                MA a;
+                coopMatLoad(a, WF.v, p.o_wp / 2 + n0 * C + 16 * k, C, RM);
+                FORB(P1)
+            }
+#endif
+            int n = n0 + 8 * int(lane >> 4);
+            FORB(P2)
+        }
+    }
+#else
+#if defined(FUSE_MERGE) && !SWAP
+    barrier();   // the merge tile goes over the U buffers
+#endif
+    [[unroll]] for (int b = 0; b < NB; ++b) {
+        int q = 16 * (NB * int(s) + b) + int(lane & 15u);
+        int Xi = 8 * wx + (q & 7) - p.sx, Yi = 8 * wy + (q >> 3) - p.sy;
+        bool inside = Xi >= 0 && Yi >= 0 && Xi < p.w && Yi < p.h;
+        [[unroll]] for (int j = 0; j < NT; ++j) {
+            int c = 16 * j + 8 * int(lane >> 4);
+#if OSR_FRAG
+            ROWS8F(t, acc[b * NT + j])
+            uvec4 d = PK8(t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7]);
+#else
+            uvec4 d = PK8(acc[b * NT + j][0], acc[b * NT + j][1], acc[b * NT + j][2], acc[b * NT + j][3], acc[b * NT + j][4], acc[b * NT + j][5], acc[b * NT + j][6], acc[b * NT + j][7]);
+#endif
+#ifdef FUSE_MERGE
+            ST8(L, SWAP * 2048 + AM(((q >> 4) << 2) + ((q & 7) >> 1), (((q >> 3) & 1) * 2 + (q & 1)) * C + c, 4 * C), d);
+#endif
+            if (inside) U4a(p.out_ + uint64_t(uint((Yi * p.w + Xi) * C + c) * 2u)).v[0] = d;
+        }
+    }
+#endif
+#ifdef FUSE_MERGE
+    // merge 2x2 (fc.comp MODE 1, same products and order), transposed: out^T = Wm A^T; lane l then holds outputs
+    // n0 + 8 (l >> 4) .. + 7 of low resolution pixel m = l & 15 (one 16-byte store, no staging)
+    barrier();
+    {
+        Ha WF = Ha(p.wb);
+        Fa MBIAS = Fa(p.wb + p.o_bf);
+        int bx = 4 * wx - p.sx / 2, by = 4 * wy - p.sy / 2;
+        for (int n0 = 16 * int(s); n0 < NOUT; n0 += 16 * NW) {
+            MC r = MC(0.0);
+#if TMK
+            MA wm_[4 * C / 16];
+            [[unroll]] for (int k = 0; k < 4 * C; k += 16) coopMatLoad(wm_[k / 16], WT, TT(p.o_wf, 4 * C, n0, k), 16, RM);
+            FENCEK();
+#endif
+            [[unroll]] for (int k = 0; k < 4 * C; k += 16) {
+#if TMK
+                MA a = wm_[k / 16];
+#else
+                MA a;
+                coopMatLoad(a, WF.v, p.o_wf / 2 + n0 * 4 * C + k, 4 * C, RM);
+#endif
+                MB b;
+                coopMatLoad(b, L, SWAP * 2048 + AM(0, k, 4 * C), 16, CM);
+                r = coopMatMulAdd(a, b, r);
+            }
+            int m = int(lane & 15u), n = n0 + 8 * int(lane >> 4);
+            int px = bx + (m & 3), py = by + (m >> 2);
+#if OSR_FRAG
+            ROWS8F(rt, r)
+#else
+#define rt r
+#endif
+            if (px >= 0 && py >= 0 && px < p.w / 2 && py < p.h / 2)
+                U4a(p.out2 + uint64_t(uint((py * (p.w / 2) + px) * NOUT + n) * 2u)).v[0] = PK8(rt[0] + MBIAS.v[n], rt[1] + MBIAS.v[n + 1],
+                    rt[2] + MBIAS.v[n + 2], rt[3] + MBIAS.v[n + 3], rt[4] + MBIAS.v[n + 4], rt[5] + MBIAS.v[n + 5], rt[6] + MBIAS.v[n + 6], rt[7] + MBIAS.v[n + 7]);
+#undef rt
+        }
+    }
+#endif
+}

@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// v1 reference kernel (FP32): per-token linear layer with the options the PaddedWindow block needs.
+// out[t][n] = act(sum_k W[n][k] * in_k(t) * rs(t) * gain[k] + b[n]) + res[t][n]
+// Token t = (x, y) over the output grid (gw x gh). Input pixel (x + ox, y + oy) of a grid of width in_w; in_mode 1
+// gathers the 2x2 block (2x+dx, 2y+dy) as k = (2dy + dx) * K/4 + c (merge). out_mode 1 scatters n = pos * N/4 + c
+// to pixel (2x+dx, 2y+dy) of a grid of width out_w (up). rs = 1 / sqrt(mean(in^2)) when RMS (no epsilon).
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "osr_common.glsl"
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PC {
+    uint64_t in_, w, b, gain, res, out_;
+    int K, N, gw, gh;
+    int in_w, ox, oy, in_cs;
+    int out_w, out_cs, res_cs, flags;   // flags: 1 rms, 2 gelu, 4 relu, 8 in_mode s2d, 16 out_mode d2s
+} p;
+
+#define TT 16
+shared float xs[TT * 640];
+shared float rs[TT];
+
+void main() {
+    int t0 = int(gl_WorkGroupID.x) * TT;
+    int T = p.gw * p.gh;
+    Fa I = Fa(p.in_);
+    for (int i = int(gl_LocalInvocationIndex); i < TT * p.K; i += 256) {
+        int tt = i / p.K, k = i % p.K, t = t0 + tt;
+        float v = 0.0;
+        if (t < T) {
+            int x = t % p.gw, y = t / p.gw;
+            int c = k, px = x, py = y;
+            if ((p.flags & 8) != 0) {
+                int C = p.K / 4, pos = k / C;
+                c = k % C;
+                px = 2 * x + (pos & 1);
+                py = 2 * y + (pos >> 1);
+            }
+            v = I.v[((py + p.oy) * p.in_w + px + p.ox) * p.in_cs + c];
+        }
+        xs[i] = v;
+    }
+    barrier();
+    if (gl_LocalInvocationIndex < TT) {
+        float s = 0.0;
+        int tt = int(gl_LocalInvocationIndex);
+        for (int k = 0; k < p.K; ++k) s += xs[tt * p.K + k] * xs[tt * p.K + k];
+        rs[tt] = (p.flags & 1) != 0 ? inversesqrt(s / float(p.K)) : 1.0;
+    }
+    barrier();
+    Fa W = Fa(p.w);
+    for (int i = int(gl_LocalInvocationIndex); i < TT * p.N; i += 256) {
+        int tt = i / p.N, n = i % p.N, t = t0 + tt;
+        if (t >= T) continue;
+        float s = 0.0;
+        for (int k = 0; k < p.K; ++k) {
+            float g = p.gain != 0ul ? Fa(p.gain).v[k] : 1.0;
+            s += W.v[n * p.K + k] * xs[tt * p.K + k] * g;
+        }
+        s *= rs[tt];
+        if (p.b != 0ul) s += Fa(p.b).v[n];
+        if ((p.flags & 2) != 0) s = gelu_poly(s);
+        if ((p.flags & 4) != 0) s = max(s, 0.0);
+        int x = t % p.gw, y = t / p.gw;
+        if (p.res != 0ul) s += Fa(p.res).v[((y + p.oy) * p.in_w + x + p.ox) * p.res_cs + n];
+        int o;
+        if ((p.flags & 16) != 0) {
+            int C = p.N / 4, pos = n / C;
+            o = ((2 * y + (pos >> 1)) * p.out_w + 2 * x + (pos & 1)) * p.out_cs + n % C;
+        } else {
+            o = (y * p.out_w + x) * p.out_cs + n;
+        }
+        Fa(p.out_).v[o] = s;
+    }
+}

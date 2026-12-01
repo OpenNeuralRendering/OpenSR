@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// RX 7000 port check (gpu/tools/h8_check.py): include/rrl_h8.glsl against the native E4M3 conversions (RDNA4,
+// VK_EXT_shader_float8) as the fast blocks use them. Per input x: [0] h8code(x), [1] native code of clamp(x, +-448) (pairs),
+// [2] h8v(clamp(x)) bits, [3] native value of the same as f32 bits; per code word w (4 codes): [4] h8e / h8o, [5] native
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_float_e4m3 : require
+#include "rrl_common.glsl"
+#include "rrl_h8.glsl"
+layout(local_size_x = 64) in;
+layout(push_constant, scalar) uniform P { uint64_t x, o; uint n; } pc;
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n) return;
+    const float x = RF32(pc.x).v[i];
+    RU32 O = RU32(pc.o);
+    const vec2 c = clamp(vec2(x, -x), vec2(-448.0), vec2(448.0));
+    const fe4m3vec2 e = fe4m3vec2(c);
+    O.v[6 * i] = h8code(x);
+    O.v[6 * i + 1] = uint(floate4m3BitsToUintEXT(e.x));
+    O.v[6 * i + 2] = floatBitsToUint(h8v(c.x));
+    O.v[6 * i + 3] = floatBitsToUint(float(e.x));
+    const uint w = floatBitsToUint(x);   // the input bits as four codes
+    const f16vec2 a = h8e(w), b = h8o(w);
+    const f16vec4 r = f16vec4(a.x, b.x, a.y, b.y);
+    O.v[6 * i + 4] = packFloat2x16(r.xy) ^ (packFloat2x16(r.zw) * 2654435761u);
+    f16vec4 n;
+    [[unroll]] for (int k = 0; k < 4; ++k) n[k] = float16_t(uintBitsToFloate4m3EXT(uint8_t(w >> (8 * k))));
+    O.v[6 * i + 5] = packFloat2x16(n.xy) ^ (packFloat2x16(n.zw) * 2654435761u);
+}

@@ -1,0 +1,625 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// OpenSR runtime: presets K (PaddedWindow, model_k.cpp) and L / M (RRLite, model_rrl.cpp) on the game's D3D12
+// device, recorded into the game's command list: input copies + conversion (here), the model's kernels, output copy
+// (here). docs/FASE4-K-RUNTIME.md, docs/FASE8-KLM-RUNTIME.md.
+// Structure after OpenFG runtime/src/runtime.cpp (ours, commit d6d22ad).
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <d3d12.h>
+#include <shlobj.h>
+
+#include "context.hpp"
+#include "embed.hpp"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstdarg>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <tuple>
+
+namespace fs = std::filesystem;
+using namespace osr;
+
+namespace osr {
+Fmt fmt_of(DXGI_FORMAT f) {
+    switch (f) {
+    case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: case DXGI_FORMAT_R8G8B8A8_TYPELESS: return F_RGBA8;
+    case DXGI_FORMAT_B8G8R8A8_UNORM: case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+    case DXGI_FORMAT_B8G8R8X8_UNORM: case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB: case DXGI_FORMAT_B8G8R8X8_TYPELESS: return F_BGRA8;
+    case DXGI_FORMAT_R10G10B10A2_UNORM: case DXGI_FORMAT_R10G10B10A2_TYPELESS: return F_RGB10A2;
+    case DXGI_FORMAT_R16G16B16A16_FLOAT: case DXGI_FORMAT_R16G16B16A16_TYPELESS: return F_RGBA16F;
+    case DXGI_FORMAT_R16G16_FLOAT: case DXGI_FORMAT_R16G16_TYPELESS: return F_RG16F;
+    case DXGI_FORMAT_R32G32_FLOAT: case DXGI_FORMAT_R32G32_TYPELESS: return F_RG32F;
+    case DXGI_FORMAT_R32_FLOAT: case DXGI_FORMAT_R32_TYPELESS: case DXGI_FORMAT_D32_FLOAT: case DXGI_FORMAT_R32G8X24_TYPELESS:
+    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT: case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS: return F_R32F;
+    case DXGI_FORMAT_R16_FLOAT: return F_R16F;
+    case DXGI_FORMAT_R16_UNORM: case DXGI_FORMAT_D16_UNORM: case DXGI_FORMAT_R16_TYPELESS: return F_R16;
+    case DXGI_FORMAT_R11G11B10_FLOAT: return F_R11G11B10F;
+    case DXGI_FORMAT_R32G32B32A32_FLOAT: case DXGI_FORMAT_R32G32B32A32_TYPELESS: return F_RGBA32F;
+    case DXGI_FORMAT_D24_UNORM_S8_UINT: case DXGI_FORMAT_R24G8_TYPELESS: case DXGI_FORMAT_R24_UNORM_X8_TYPELESS: return F_D24;
+    default: return F_NONE;
+    }
+}
+uint32_t bpp(Fmt f) {
+    switch (f) {
+    case F_RGBA16F: case F_RG32F: return 8;
+    case F_R16F: case F_R16: return 2;
+    case F_RGBA32F: return 16;
+    default: return 4;
+    }
+}
+// bits the ingest takes beside the format code, so it reads what a view of the texture's own format gives: 256 =
+// sRGB-encoded 8-bit colour (decoded to linear), 512 = no alpha channel (X8: alpha 1)
+static int fmt_bits(DXGI_FORMAT f) {
+    switch (f) {
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: return 256;
+    case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB: return 256 | 512;
+    case DXGI_FORMAT_B8G8R8X8_UNORM: case DXGI_FORMAT_B8G8R8X8_TYPELESS: return 512;
+    default: return 0;
+    }
+}
+float half_val(double x) {   // the f16 value of x (round to nearest), as a float
+    uint16_t h = f16_rne(x);
+    int e = (h >> 10) & 31, m = h & 1023;
+    double v = e == 0 ? std::ldexp(double(m), -24) : std::ldexp(double(m | 1024), e - 25);
+    return float((h & 0x8000) ? -v : v);
+}
+
+}  // namespace osr
+
+namespace {
+
+std::mutex g_err_m;
+std::string g_err;
+void set_err(const std::string& e) {
+    std::lock_guard<std::mutex> l(g_err_m);
+    g_err = e;
+}
+
+std::wstring default_cache() {
+    std::wstring cache;
+    PWSTR la = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &la))) cache = std::wstring(la) + L"\\OpenNR\\sr";
+    CoTaskMemFree(la);
+    return cache;
+}
+
+fs::path module_dir() {
+    if (!osr::embed::root.empty()) return osr::embed::root;
+    HMODULE self = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(&set_err), &self);
+    wchar_t mp[MAX_PATH] = {};
+    GetModuleFileNameW(self, mp, MAX_PATH);
+    return fs::path(mp).parent_path();
+}
+
+// The GPU family from the EF_AMDGPU_MACH of the driver's ELF: RDNA4 (gfx1200 / gfx1201) runs the opensr kernels; RDNA3 and
+// RDNA 3.5 (gfx1100-1103, gfx1150-1153) the set built for their fragment layout (CMake OSR_GFX11, opensr-gfx11 beside
+// opensr, marker rdna3.txt). Anything else is refused. Returns true for RDNA3.
+bool gpu_family(const std::vector<uint8_t>& elf, const std::string& gpu) {
+    const uint32_t mach = elf_mach(elf);
+    if (mach == 0x48 || mach == 0x4e) return false;
+    for (uint32_t m : {0x41u, 0x46u, 0x47u, 0x44u, 0x43u, 0x4au, 0x55u, 0x58u})
+        if (mach == m) return true;
+    throw std::invalid_argument("GPU " + gpu + " (gfx mach 0x" + [&] { char b[16]; snprintf(b, sizeof b, "%x", mach); return std::string(b); }() +
+                                ") is not an RX 9000 (RDNA4) or RX 7000 (RDNA3): OpenSR runs on those only");
+}
+
+bool rdna3_set(const fs::path& d) { return fs::exists(d / L"rdna3.txt"); }
+
+// RDNA3: the kernel folder holding the RX 7000 set (data_dir as given when it is one, else opensr-gfx11 beside it)
+fs::path rdna3_dir(const fs::path& d) {
+    if (rdna3_set(d)) return d;
+    const fs::path g = d.parent_path() / (d.filename().wstring() + L"-gfx11");
+    if (!rdna3_set(g)) throw std::invalid_argument("RX 7000 (RDNA3) GPU: the RX 7000 kernels (" + g.filename().string() + ") are not installed");
+    return g;
+}
+
+}  // namespace
+
+namespace osr {
+
+namespace embed {
+std::filesystem::path root;
+bool (*adapter_ids)(const void*, AdapterIds&) = nullptr;
+}  // namespace embed
+
+OsrContext::~OsrContext() {
+    if (gpu) {
+        if (model) model->destroy(*this);
+        for (auto& [n, x] : b) gpu->destroy(x);
+        if (prm.res) gpu->destroy(prm);
+        for (auto& [n, x] : k) gpu->destroy(x);
+        gpu.reset();
+    }
+    if (logf) fclose(logf);
+}
+
+void OsrContext::log(const char* fmt, ...) {
+    if (!logf) return;
+    char buf[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    fprintf(logf, "%02d:%02d:%02d.%03d %s\n", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds, buf);
+    fflush(logf);
+}
+
+void OsrContext::create(const OsrCreateInfo& ci) {
+    if (ci.preset != OSR_PRESET_K && ci.preset != OSR_PRESET_L && ci.preset != OSR_PRESET_M) throw std::invalid_argument("unknown preset");
+    if (ci.backend != OSR_BACKEND_D3D12 || !ci.d3d12_device) throw std::invalid_argument("only the D3D12 backend is built");
+    flags = ci.flags;
+    options = ci.size >= offsetof(OsrCreateInfo, options) + sizeof(ci.options) ? ci.options : 0;
+    model = ci.preset == OSR_PRESET_K ? make_model_k() : make_model_rrl(ci.preset);
+    model->check_flags(flags);   // LDR / MV at output resolution: per model
+    ow = ci.output_width, oh = ci.output_height, mw = ci.max_render_width, mh = ci.max_render_height;
+    if (!ow || !oh || !mw || !mh || mw > ow || mh > oh || ow > 8192 || oh > 8192)
+        throw std::invalid_argument("sizes: render must be 1..output per axis, output up to 8192");
+    opitch = (ow + 31) / 32 * 32;
+    auto* dev = static_cast<ID3D12Device*>(ci.d3d12_device);
+
+    const fs::path dir = module_dir();
+    const fs::path logp = ci.log_path && *ci.log_path ? fs::path(ci.log_path) : dir / L"opensr.log";
+    logf = _wfopen(logp.c_str(), L"a");
+    spv = ci.data_dir && *ci.data_dir ? fs::path(ci.data_dir) : dir / L"opensr";
+    const std::wstring cache = ci.cache_dir && *ci.cache_dir ? std::wstring(ci.cache_dir) : default_cache();
+    cache_root = cache;
+    const char* pname = ci.preset == OSR_PRESET_K ? "K" : ci.preset == OSR_PRESET_L ? "L" : "M";
+    log("OpenSR %s: create preset %s, %ux%u -> %ux%u, flags 0x%x", OSR_RUNTIME_VERSION, pname, mw, mh, ow, oh, flags);
+
+    auto t0 = std::chrono::steady_clock::now();
+    LUID luid = dev->GetAdapterLuid();
+    const AdapterInfo ad = adapter_info(&luid, cache);
+    if (!ad.ok) throw std::runtime_error("DXGI: the device's adapter was not found");
+    if (ad.vendor != 0x1002) throw std::invalid_argument("GPU " + ad.name + " is not an AMD Radeon");
+    gpu_name = ad.name;
+    std::string e;
+    gpu = std::make_unique<D3dGpu>();
+    if (!gpu->init(dev, &vkc, ad.cache, e)) throw std::invalid_argument("D3D12 path: " + e);
+    if (gpu_family(gpu->elf_of((spv / L"osr_pack.spv").string(), 32), gpu_name)) {   // the ELF the context loads anyway
+        spv = rdna3_dir(spv);
+        log("RX 7000 (RDNA3) GPU: kernels from %s", spv.string().c_str());
+    }
+    rdna3 = rdna3_set(spv);
+    if (!ci.dlss_path || !*ci.dlss_path) throw std::invalid_argument("no nvngx_dlss.dll given (the weights come from it)");
+
+    // common buffers: ingested inputs, output
+    const uint64_t R = uint64_t(mw) * mh;
+    const uint64_t RM = (flags & OSR_CREATE_MV_LOW_RES) ? R : uint64_t(ow) * oh;   // motion vectors at render or output size
+    mk("color", R * 8), mk("depth", R * 4), mk("mv", RM * 8), mk("expo", 256);
+    mk("out", uint64_t(opitch) * oh * 8);
+    prm = gpu->create_upload(uint64_t(D3dGpu::kSlots) * kSlotBytes);
+    if (model->views(flags)) {   // inputs and output through views of the game's textures, the copies as the reserve
+        std::string why;
+        if (const char* ev = getenv("OSR_DIRECT"); ev && !strcmp(ev, "0")) why = "turned off (OSR_DIRECT=0)";
+        else if (gpu->init_views(why)) {
+            // the views' check depends on the driver, not on the context: once per adapter in the process (a game
+            // recreates the feature on every resolution or mode change)
+            static std::mutex vm;
+            static std::map<uint64_t, std::string> verdicts;
+            const LUID l = dev->GetAdapterLuid();
+            const uint64_t key = (uint64_t(uint32_t(l.HighPart)) << 32) | l.LowPart;
+            std::lock_guard<std::mutex> g(vm);
+            auto it = verdicts.find(key);
+            why = it != verdicts.end() ? it->second : (verdicts[key] = check_views());
+        }
+        views_ok = why.empty();
+        if (views_ok) log(model->views_in(flags) ? "views: colour / depth / motion read from the game's textures, output stored into it (check passed)"
+                                                 : "views: output stored into the game's texture (check passed)");
+        else log("views: copies (%s)", why.c_str());
+    }
+    model->create(*this, ci.dlss_path);
+    for (const char* n : {"osr_ingest", "osr_pack"}) K(n);
+    auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    info.size = sizeof info;
+    info.state = OSR_STATE_READY;
+    info.preset = ci.preset;
+    info.backend = OSR_BACKEND_D3D12;
+    info.network_width = nw, info.network_height = nh;
+    snprintf(info.message, sizeof info.message, "ready on %s (D3D12, preset %s)%s", gpu_name.c_str(), pname,
+             weights_by_content ? ", weights found by content (other build of 310.9.16)" : "");
+    log("ready: %s, network %ux%u, pipelines %u cached / %u built%s, %.0f ms", gpu_name.c_str(), nw, nh, gpu->cache_hits(), gpu->cache_misses(),
+        vkc ? "" : ", no Vulkan device", ms);
+}
+
+void OsrContext::ingest(const OsrTexture& t, const char* raw, const char* dst, int mode, uint32_t w, uint32_t h, float scale) {
+    auto* tex = static_cast<ID3D12Resource*>(t.resource);
+    Fmt f = F_NONE;
+    if (tex) {
+        D3D12_RESOURCE_DESC d = tex->GetDesc();
+        f = fmt_of(d.Format);
+        if (f == F_NONE) throw std::invalid_argument("input texture format " + std::to_string(int(d.Format)) + " not supported");
+        const uint32_t pitch = pitch_of(w, f);
+        // rows without padding in a format the models read as is (colour f16 RGBA, depth f32, motion f32 RG): the copy
+        // goes straight into the model's buffer, no conversion pass
+        if ((mode == 0 && f == F_RGBA16F && pitch == w * 8) || (mode == 1 && f == F_R32F && pitch == w * 4) ||
+            (mode == 2 && f == F_RG32F && pitch == w * 8)) {
+            gpu->copy_texture_to_buffer(tex, t.state, B(dst), 0, pitch, w, h, t.x, t.y);
+            return;
+        }
+        // sized for the largest render size at once: dynamic resolution never reallocates in the middle of a game.
+        // Motion vectors at output size (MVLowRes off) come in at ow x oh, past the render maximum
+        const uint32_t xw = mode == 3 ? w : std::max(w, mw), xh = mode == 3 ? h : std::max(h, mh);
+        ensure(raw, uint64_t(pitch_of(xw, f)) * xh);
+        gpu->copy_texture_to_buffer(tex, t.state, B(raw), 0, pitch, w, h, t.x, t.y);
+        run("osr_ingest", gdiv(w, 16), gdiv(h, 16), PC().a(B(raw)).a(B(dst)).u(pitch).i(int(w)).i(int(h)).i(mode).i(int(f) | fmt_bits(d.Format)).i(1).f(scale));
+    } else {   // exposure absent
+        run("osr_ingest", 1, 1, PC().a(B(dst)).a(B(dst)).u(0).i(1).i(1).i(mode).i(0).i(0).f(scale));
+    }
+}
+
+// The views path on known data, on the own list: an rgba16f texture (finite halves, denormals first), an r32f one
+// (denormals, negative zero), an rg16f one and an rgba16f motion one (the rg16f values in .xy, NaN / inf / denormals
+// in .zw) read by osr_vcheck_v through views 0..3, view 0 stored into an rgba16f UAV; every value must come out with
+// the bits the copy path gives the kernels. Empty when it does.
+std::string OsrContext::check_views() {
+    constexpr UINT W = 16, H = 4, N = W * H;
+    auto h2f = [](uint16_t x) {
+        uint32_t s = (x & 0x8000u) << 16, e = (x >> 10) & 31, m = x & 1023, u;
+        if (e) u = s | ((e + 112u) << 23) | (m << 13);
+        else if (!m) u = s;
+        else {
+            float v = std::ldexp(float(m), -24);
+            memcpy(&u, &v, 4);
+            u |= s;
+        }
+        return u;
+    };
+    std::vector<uint16_t> col(N * 4), mvh(N * 2), mv4(N * 4);
+    std::vector<uint32_t> dep(N);
+    for (uint32_t i = 0; i < N * 4; ++i) {
+        uint16_t h = uint16_t(i * 2654435761u >> 7);
+        if ((h & 0x7c00) == 0x7c00) h &= 0xbfff;   // no inf / NaN
+        col[i] = i < 8 ? uint16_t(i + 1) : h;
+        if (i < N * 2) mvh[i] = uint16_t(h ^ 0x3c00);
+    }
+    const uint16_t zw[6] = {0x7e00, 0x7c00, 0xfc00, 0x0001, 0x8000, 0x7bff};
+    for (uint32_t i = 0; i < N; ++i)
+        mv4[i * 4] = mvh[i * 2], mv4[i * 4 + 1] = mvh[i * 2 + 1], mv4[i * 4 + 2] = zw[i % 6], mv4[i * 4 + 3] = zw[(i + 3) % 6];
+    for (uint32_t i = 0; i < N; ++i) dep[i] = i < 4 ? i + 1 : i == 4 ? 0x80000000u : (i * 2654435761u) & 0xbf7fffffu;
+    ID3D12Device* dev = gpu->d3d();
+    std::vector<ID3D12Resource*> own;
+    auto res = [&](const D3D12_RESOURCE_DESC& rd, D3D12_HEAP_TYPE t, D3D12_RESOURCE_STATES st) {
+        D3D12_HEAP_PROPERTIES hp{t};
+        ID3D12Resource* r = nullptr;
+        if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, st, nullptr, IID_PPV_ARGS(&r)))) throw std::runtime_error("check resource");
+        own.push_back(r);
+        return r;
+    };
+    auto tex = [&](DXGI_FORMAT f, bool uav) {
+        return res({D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, W, H, 1, 1, f, {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                    uav ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE},
+                   D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
+    };
+    auto buf = [&](UINT64 n, D3D12_HEAP_TYPE t) {
+        return res({D3D12_RESOURCE_DIMENSION_BUFFER, 0, n, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR},
+                   t, t == D3D12_HEAP_TYPE_UPLOAD ? D3D12_RESOURCE_STATE_GENERIC_READ : D3D12_RESOURCE_STATE_COPY_DEST);
+    };
+    Buffer got = gpu->create(N * 9 * 4);
+    std::string why;
+    try {
+        const DXGI_FORMAT fm[5] = {DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT,
+                                   DXGI_FORMAT_R16G16B16A16_FLOAT};
+        ID3D12Resource* t[5] = {tex(fm[0], false), tex(fm[1], false), tex(fm[2], false), tex(fm[3], false), tex(fm[4], true)};
+        ID3D12Resource *up = buf(256 * H * 4, D3D12_HEAP_TYPE_UPLOAD), *rb = buf(256 * H, D3D12_HEAP_TYPE_READBACK);
+        uint8_t* mp = nullptr;
+        if (FAILED(up->Map(0, nullptr, reinterpret_cast<void**>(&mp)))) throw std::runtime_error("check map");
+        for (UINT y = 0; y < H; ++y) {
+            memcpy(mp + y * 256, col.data() + y * W * 4, W * 8);
+            memcpy(mp + 256 * H + y * 256, dep.data() + y * W, W * 4);
+            memcpy(mp + 512 * H + y * 256, mvh.data() + y * W * 2, W * 4);
+            memcpy(mp + 768 * H + y * 256, mv4.data() + y * W * 4, W * 8);
+        }
+        up->Unmap(0, nullptr);
+        K("osr_vcheck_v");   // a missing kernel throws here, not with the own list's lock held
+        gpu->begin_own();
+        ID3D12GraphicsCommandList* l = gpu->list();
+        D3D12_RESOURCE_BARRIER bar[5];
+        for (int i = 0; i < 4; ++i) {
+            D3D12_TEXTURE_COPY_LOCATION to{t[i], D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}}, from{up, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+            from.PlacedFootprint = {UINT64(256 * H * i), {fm[i], W, H, 1, 256}};
+            l->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+        }
+        for (int i = 0; i < 5; ++i) {
+            bar[i] = {D3D12_RESOURCE_BARRIER_TYPE_TRANSITION};
+            bar[i].Transition = {t[i], D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST,
+                               i < 4 ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+            if (i < 4) gpu->srv(t[i], i, fm[i]);
+        }
+        l->ResourceBarrier(5, bar);
+        gpu->uav(t[4], kViewSrvs, fm[4]);
+        run("osr_vcheck_v", 1, 1, PC().a(got).i(int(W)));
+        gpu->barrier();
+        bar[4].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS, bar[4].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        l->ResourceBarrier(1, &bar[4]);
+        D3D12_TEXTURE_COPY_LOCATION to{rb, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}}, from{t[4], D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+        to.PlacedFootprint = {0, {fm[4], W, H, 1, 256}};
+        l->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+        gpu->submit_own();
+        std::vector<uint32_t> g(N * 9);
+        gpu->download(got, g.data(), N * 9 * 4);
+        std::vector<uint16_t> st(N * 4);
+        if (FAILED(rb->Map(0, nullptr, reinterpret_cast<void**>(&mp)))) throw std::runtime_error("check map");
+        for (UINT y = 0; y < H; ++y) memcpy(st.data() + y * W * 4, mp + y * 256, W * 8);
+        rb->Unmap(0, nullptr);
+        for (uint32_t i = 0; i < N && why.empty(); ++i) {
+            for (int c = 0; c < 4; ++c)
+                if (g[i * 9 + c] != h2f(col[i * 4 + c])) why = "an rgba16f texel read through the view differs from its value";
+            if (g[i * 9 + 4] != dep[i]) why = "an r32f texel read through the view differs from its bits";
+            for (int c = 0; c < 2; ++c) {
+                if (g[i * 9 + 5 + c] != h2f(mvh[i * 2 + c])) why = "an rg16f texel read through the view differs from its value";
+                if (g[i * 9 + 7 + c] != h2f(mvh[i * 2 + c])) why = "an rgba16f motion texel read through the view differs from its value";
+            }
+        }
+        if (why.empty() && st != col) why = "an rgba16f store through the UAV changed the bits";
+    } catch (const std::exception& e) {
+        why = e.what();
+    }
+    gpu->destroy(got);
+    for (auto* r : own) r->Release();   // the own queue is idle
+    return why;
+}
+
+// DXGI format of the view a model's *_v kernel reads input `kind` (0 colour, 1 depth, 2 motion) through, or UNKNOWN
+// when its texel fetch might not give the value the copy path gives (unorm, sRGB, D24, R16 and f32 colour, which
+// the copy path rounds to f16, stay on the copies)
+static DXGI_FORMAT view_format(DXGI_FORMAT f, int kind) {
+    switch (kind) {
+    case 0:
+        if (f == DXGI_FORMAT_R16G16B16A16_FLOAT || f == DXGI_FORMAT_R16G16B16A16_TYPELESS) return DXGI_FORMAT_R16G16B16A16_FLOAT;
+        if (f == DXGI_FORMAT_R11G11B10_FLOAT) return f;
+        break;
+    case 1:
+        if (f == DXGI_FORMAT_R32_FLOAT || f == DXGI_FORMAT_R32_TYPELESS || f == DXGI_FORMAT_D32_FLOAT) return DXGI_FORMAT_R32_FLOAT;
+        if (f == DXGI_FORMAT_R32G8X24_TYPELESS || f == DXGI_FORMAT_D32_FLOAT_S8X24_UINT || f == DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS)
+            return DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+        if (f == DXGI_FORMAT_R16_FLOAT) return f;
+        break;
+    default:   // the kernels take .xy of the fetch, so the blue / alpha a game leaves in rgba16f motion never reach them
+        if (f == DXGI_FORMAT_R16G16_FLOAT || f == DXGI_FORMAT_R16G16_TYPELESS) return DXGI_FORMAT_R16G16_FLOAT;
+        if (f == DXGI_FORMAT_R16G16B16A16_FLOAT || f == DXGI_FORMAT_R16G16B16A16_TYPELESS) return DXGI_FORMAT_R16G16B16A16_FLOAT;
+        if (f == DXGI_FORMAT_R32G32_FLOAT || f == DXGI_FORMAT_R32G32_TYPELESS) return DXGI_FORMAT_R32G32_FLOAT;
+    }
+    return DXGI_FORMAT_UNKNOWN;
+}
+
+// This frame's views: all inputs the model reads must have one (else everything goes through the copies); the output
+// is stored in place when it is an rgba16f texture that takes a UAV. A model without input views (views_in) has the
+// output only; one with views_out_alone keeps the output's view on a frame whose inputs are copied. The textures are
+// moved into a readable / UAV state when they are not in one; back: the moves to undo after the frame.
+void OsrContext::plan_views(const OsrFrame& fr, std::vector<D3D12_RESOURCE_BARRIER>& back) {
+    direct_in = direct_out = false;
+    if (!views_ok) return;
+    bool vin = model->views_in(flags);
+    const OsrTexture* in[3] = {&fr.color, model->needs_depth(flags) ? &fr.depth : nullptr, &fr.motion};
+    DXGI_FORMAT vf[3] = {};
+    for (int i = 0; i < 3 && vin; ++i) {
+        if (!in[i]) continue;
+        auto* r = static_cast<ID3D12Resource*>(in[i]->resource);
+        const D3D12_RESOURCE_DESC d = r->GetDesc();
+        if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.SampleDesc.Count != 1 || (d.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) ||
+            !(vf[i] = view_format(d.Format, i))) {
+            if (!model->views_out_alone()) return;
+            vin = false;
+        }
+    }
+    if (!vin) in[0] = in[1] = in[2] = nullptr;
+    std::vector<D3D12_RESOURCE_BARRIER> to;
+    auto move = [&](ID3D12Resource* r, uint32_t st, D3D12_RESOURCE_STATES want) {
+        for (auto& x : to)
+            if (x.Transition.pResource == r) return;
+        D3D12_RESOURCE_BARRIER x{D3D12_RESOURCE_BARRIER_TYPE_TRANSITION};
+        x.Transition = {r, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATES(st), want};
+        to.push_back(x);
+        std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
+        back.push_back(x);
+    };
+    for (int i = 0; i < 3; ++i) {
+        if (!in[i]) continue;
+        auto* r = static_cast<ID3D12Resource*>(in[i]->resource);
+        gpu->srv(r, uint32_t(i), vf[i]);
+        if (!(in[i]->state & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)) move(r, in[i]->state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    }
+    direct_in = vin;
+    auto* out = static_cast<ID3D12Resource*>(fr.output.resource);
+    const D3D12_RESOURCE_DESC od = out->GetDesc();
+    if ((od.Format == DXGI_FORMAT_R16G16B16A16_FLOAT || od.Format == DXGI_FORMAT_R16G16B16A16_TYPELESS) &&
+        od.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && od.SampleDesc.Count == 1 && (od.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) {
+        gpu->uav(out, kViewSrvs, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        if (fr.output.state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) move(out, fr.output.state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        direct_out = true;
+    }
+    if (!to.empty()) gpu->list()->ResourceBarrier(UINT(to.size()), to.data());
+}
+
+void OsrContext::evaluate(const OsrFrame& fr, ID3D12GraphicsCommandList* cl) {
+    const uint32_t rw = fr.render_width, rh = fr.render_height;
+    if (!rw || !rh || rw > mw || rh > mh) throw std::invalid_argument("render size outside the context maximum");
+    const bool depth = fr.depth.resource || !model->needs_depth(flags);   // the K with MV at output size does not read it
+    if (!fr.color.resource || !depth || !fr.motion.resource || !fr.output.resource)
+        throw std::invalid_argument("colour, depth, motion and output textures are required");
+    auto* out_tex = static_cast<ID3D12Resource*>(fr.output.resource);
+    const Fmt fo = fmt_of(out_tex->GetDesc().Format);
+    if (fo != F_RGBA16F && fo != F_R11G11B10F && fo != F_RGBA32F && fo != F_RGBA8 && fo != F_BGRA8 && fo != F_RGB10A2)
+        throw std::invalid_argument("output format " + std::to_string(int(out_tex->GetDesc().Format)) + " not supported");
+    // a box past its texture (wrong MVLowRes flag, sub-rect outside) fails the frame: the copies would read or write
+    // past the resource and the views would read zeros
+    const bool mvlo = flags & OSR_CREATE_MV_LOW_RES;
+    for (auto [t, name, w, h] : {std::tuple{&fr.color, "colour", rw, rh}, std::tuple{&fr.depth, "depth", rw, rh},
+                                 std::tuple{&fr.motion, "motion", mvlo ? rw : ow, mvlo ? rh : oh}, std::tuple{&fr.exposure, "exposure", 1u, 1u},
+                                 std::tuple{&fr.output, "output", ow, oh}}) {
+        if (!t->resource) continue;
+        const D3D12_RESOURCE_DESC d = static_cast<ID3D12Resource*>(t->resource)->GetDesc();
+        // an exposure format the ingest does not read would fail the frame after the views' state moves were recorded
+        if (t == &fr.exposure && fmt_of(d.Format) == F_NONE)
+            throw std::invalid_argument("exposure texture format " + std::to_string(int(d.Format)) + " not supported");
+        if (uint64_t(t->x) + w > d.Width || uint64_t(t->y) + h > d.Height)
+            throw std::invalid_argument(std::string(name) + ": " + std::to_string(w) + "x" + std::to_string(h) + " at " + std::to_string(t->x) + "," +
+                                        std::to_string(t->y) + " does not fit the " + std::to_string(d.Width) + "x" + std::to_string(d.Height) + " texture");
+    }
+    const bool reset = (fr.flags & OSR_FRAME_RESET) || frames == 0;
+    const uint32_t slot = uint32_t(frames % D3dGpu::kSlots);
+
+    // timings of the frame recorded kSlots - 1 ago (resolved into its slot by then)
+    if (frames >= D3dGpu::kSlots - 1) {
+        std::vector<uint64_t> ts(5);
+        if (gpu->read_stamps(uint32_t((frames + 1) % D3dGpu::kSlots), ts)) {
+            const double f = 1000.0 / double(gpu->timestamp_frequency());
+            const double tot = double(ts[4] - ts[0]) * f;
+            info.gpu_ms_last = float(tot);
+            ms_sum += tot, ++ms_n;
+            for (int i = 0; i < 4; ++i) parts_sum[i] += double(ts[i + 1] - ts[i]) * f;
+            info.gpu_ms_average = float(ms_sum / ms_n);
+            for (int i = 0; i < 4; ++i) info.gpu_ms_parts[i] = float(parts_sum[i] / ms_n);
+            if (ms_n == 120 || ms_n % 600 == 0)
+                log("gpu %.3f ms per frame (copies + conversion %.3f, input %.3f, network %.3f, output %.3f), %u frames", info.gpu_ms_average,
+                    info.gpu_ms_parts[0], info.gpu_ms_parts[1], info.gpu_ms_parts[2], info.gpu_ms_parts[3], ms_n);
+        }
+    }
+
+    gpu->bind(cl, slot);
+    gpu->stamp();
+    std::vector<D3D12_RESOURCE_BARRIER> back;
+    plan_views(fr, back);
+    if (const int path = views_ok ? 1 + int(direct_in) + 2 * int(direct_out) : 0; path != last_path) {
+        if (views_ok) log("frame %llu: inputs %s, output %s", (unsigned long long)frames, direct_in ? "through views" : "copied",
+                          direct_out ? "stored in place" : "copied");
+        last_path = path;
+    }
+    if (!direct_in) {
+        ingest(fr.color, "raw_color", "color", 0, rw, rh);
+        if (fr.depth.resource) ingest(fr.depth, "raw_depth", "depth", 1, rw, rh);
+        if (flags & OSR_CREATE_MV_LOW_RES) ingest(fr.motion, "raw_mv", "mv", 2, rw, rh);
+        else ingest(fr.motion, "raw_mv", "mv", 2, ow, oh);
+    }
+    const float pre = fr.pre_exposure != 0 ? fr.pre_exposure : 1.0f, es = fr.exposure_scale != 0 ? fr.exposure_scale : 1.0f;
+    ingest(fr.exposure, "raw_expo", "expo", 3, 1, 1, es / pre);
+    gpu->stamp();
+    ofmt = fo, out_packed = false;
+    if (!direct_out && fo != F_RGBA16F) ensure("raw_out", uint64_t(pitch_of(ow, fo)) * oh);
+    model->evaluate(*this, fr, reset, slot);   // two stamps inside (after its input stage, after its network)
+    if (direct_out) {
+        gpu->barrier();   // the stores done before the game's next use, whatever its state
+    } else if (fo == F_RGBA16F) {
+        gpu->copy_buffer_to_texture(B("out"), opitch * 8, out_tex, fr.output.state, ow, oh, fr.output.x, fr.output.y);
+    } else {
+        const uint32_t pitch = pitch_of(ow, fo);
+        if (!out_packed) run("osr_pack", gdiv(ow, 16), gdiv(oh, 16), PC().a(B("out")).a(B("raw_out")).u(pitch).i(int(ow)).i(int(oh)).i(int(opitch)).i(int(fo)));
+        gpu->copy_buffer_to_texture(B("raw_out"), pitch, out_tex, fr.output.state, ow, oh, fr.output.x, fr.output.y);
+    }
+    if (!back.empty()) cl->ResourceBarrier(UINT(back.size()), back.data());
+    gpu->stamp();
+    gpu->unbind();
+    ++frames;
+    info.frames = uint32_t(frames);
+}
+
+}  // namespace osr
+// ---- C API
+
+namespace {
+
+template <class F> int32_t guarded(OsrContext* c, F&& f) {
+    try {
+        f();
+        return OSR_OK;
+    } catch (const std::invalid_argument& e) {
+        if (c) c->log("error: %s", e.what());
+        set_err(e.what());
+        return OSR_INVALID_ARGUMENT;
+    } catch (const std::exception& e) {
+        if (c) c->log("error: %s", e.what());
+        set_err(e.what());
+        if (c) {
+            c->info.state = OSR_STATE_FAILED;
+            snprintf(c->info.message, sizeof c->info.message, "%s", e.what());
+        }
+        return strstr(e.what(), "removed") ? OSR_DEVICE_LOST : OSR_FAILED;
+    }
+}
+
+int32_t api_check(const void* luid, const wchar_t* dlss) {
+    return guarded(nullptr, [&] {
+        // a warm ELF cache answers without a Vulkan device (the cached osr_pack ELF carries the gfx target)
+        const AdapterInfo ad = adapter_info(luid, default_cache());
+        if (ad.ok && ad.vendor != 0x1002) throw std::invalid_argument("GPU " + ad.name + " is not an AMD Radeon");
+        const std::string pack = (module_dir() / L"opensr" / L"osr_pack.spv").string();
+        std::vector<uint8_t> elf = ad.ok ? cached_elf(ad.cache, pack, 32) : std::vector<uint8_t>();
+        std::string name = ad.name;
+        if (elf.empty()) {
+            VkCompiler vc;
+            std::string e;
+            if (!vc.init(static_cast<const uint8_t*>(luid), e)) throw std::runtime_error("Vulkan: " + e);
+            elf = vc.pipeline_elf(pack, 32);
+            name = vc.name;
+            if (ad.ok && !elf.empty()) store_elf(ad.cache, pack, 32, elf);
+        }
+        if (gpu_family(elf, name)) rdna3_dir(module_dir() / L"opensr");
+        if (dlss && *dlss) {
+            Blob b;
+            std::string l;
+            load_k_blob(dlss, b, l, default_cache());
+        }
+    });
+}
+
+int32_t api_create(const OsrCreateInfo* ci, void** ctx) {
+    if (!ci || !ctx || ci->size < offsetof(OsrCreateInfo, options)) return set_err("bad OsrCreateInfo"), OSR_INVALID_ARGUMENT;
+    auto c = std::make_unique<OsrContext>();
+    int32_t r = guarded(c.get(), [&] { c->create(*ci); });
+    if (r == OSR_OK) *ctx = c.release();
+    return r;
+}
+
+int32_t api_destroy(void* ctx) {
+    delete static_cast<OsrContext*>(ctx);
+    return OSR_OK;
+}
+
+int32_t api_evaluate(void* ctx, const OsrFrame* fr, void* cl) {
+    auto* c = static_cast<OsrContext*>(ctx);
+    if (!c || !fr || !cl || fr->size < sizeof(OsrFrame)) return set_err("bad arguments"), OSR_INVALID_ARGUMENT;
+    std::lock_guard<std::mutex> l(c->m);
+    return guarded(c, [&] { c->evaluate(*fr, static_cast<ID3D12GraphicsCommandList*>(cl)); });
+}
+
+int32_t api_info(void* ctx, OsrInfo* info) {
+    auto* c = static_cast<OsrContext*>(ctx);
+    if (!c || !info) return OSR_INVALID_ARGUMENT;
+    std::lock_guard<std::mutex> l(c->m);
+    *info = c->info;
+    return OSR_OK;
+}
+
+int32_t api_last_error(char* buf, uint32_t n) {
+    std::lock_guard<std::mutex> l(g_err_m);
+    if (buf && n) snprintf(buf, n, "%s", g_err.c_str());
+    return OSR_OK;
+}
+
+}  // namespace
+
+extern "C" OSR_EXPORT int32_t OsrGetApi(uint32_t abi, OsrApi* api) {
+    if (abi != OSR_ABI_VERSION || !api) return OSR_UNSUPPORTED;
+    api->abi_version = OSR_ABI_VERSION;
+    api->Check = api_check;
+    api->Create = api_create;
+    api->Destroy = api_destroy;
+    api->Evaluate = api_evaluate;
+    api->GetInfo = api_info;
+    api->GetLastError = api_last_error;
+    return OSR_OK;
+}

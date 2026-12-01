@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// RRLite auto-exposure (the DLL's own chain: cuda_dldn_engine_luma_convert + 3x reduce_sum + auto_exposure_copy,
+// docs/FASE6-RTX-DUMPS.md section 2.1), same sum order as the CUDA kernels.
+// Dispatch 1: grid (G, 1), G = ceil(n / 512), n = gw gh, gw x gh = 960 x 540 (fixed): luma of the point-sampled grid
+//   (x (w - 1) / (gw - 1) + 0.5 truncated), times 1 / n, block sums -> lum[0..G).
+// Dispatch 2: grid (1, 2): the remaining reduce_sum passes (lum[G..] as scratch), then
+//   exposure = 0.23547087609767914 / max(sum, 0.005) (f64 in the DLL; the constant is exact in f32: one residual step gives the rounded quotient), stored as the
+//   f16 value truncated toward zero (R16F surface store) -> expo_cur.
+// Reads RrlFrame render, color, lum; writes lum, expo_cur. 256 threads, subgroups of 32 (as the CUDA warps).
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
+#include "rrl_common.glsl"
+#include "rrl_frame.glsl"
+layout(local_size_x = 256) in;
+
+shared float sw[8];
+
+float rcp_rn(float x) {          // 1 / x rounded to nearest (Newton step on the hardware reciprocal)
+    precise float r = 1.0 / x;
+    precise float e = fma(-x, r, 1.0);
+    precise float q = fma(r, e, r);
+    return q;
+}
+
+// reduce_sum block: warp tree (shfl.down 16..1), then the 8 warp sums in lanes 0..7 of warp 0 (the CUDA kernel's
+// second tree reads lanes outside its member mask for offsets 16 and 8: taken as 0)
+float block_sum(float v) {
+    uint lane = gl_SubgroupInvocationID, wid = gl_SubgroupID;
+    for (uint off = 16u; off >= 1u; off >>= 1) {
+        precise float o = subgroupShuffleDown(v, off);
+        if (lane + off < 32u) v += o;
+    }
+    if (lane == 0u) sw[wid] = v;
+    barrier();
+    float r = 0.0;
+    if (wid == 0u) {
+        float s = lane < 8u ? sw[lane] : 0.0;
+        for (uint off = 16u; off >= 1u; off >>= 1) {
+            precise float o = subgroupShuffleDown(s, off);
+            if (lane + off < 8u) s += o;
+        }
+        r = s;
+    }
+    barrier();
+    return r;     // valid in thread 0
+}
+
+void main() {
+    RrlFrame F = RRL_F;
+    const int w = F.render.x, h = F.render.y;
+    const int gw = 960, gh = 540;   // fixed (the RTX frames of Balanced / Performance match only with it; 3w/4 x 3h/4 coincides in Quality)
+    const uint n = uint(gw * gh);
+    const uint G = (n + 511u) / 512u;
+    const uint t = gl_LocalInvocationIndex;
+    RF32 L = RF32(F.lum);
+    if (gl_NumWorkGroups.y == 1u) {
+        RF16x4 C = RF16x4(F.color);
+        const float scale = rcp_rn(float(n));
+        const float rx = rcp_rn(float(gw - 1)), ry = rcp_rn(float(gh - 1));
+        precise float acc = 0.0;
+        for (uint k = gl_WorkGroupID.x * 256u + t; k < n; k += G * 256u) {
+            int x = int(k % uint(gw)), y = int(k / uint(gw));
+            precise float fx = float(x) * rx;
+            precise float fy = float(y) * ry;
+            precise float sx = fma(fx, float(w - 1), 0.0) + 0.5;
+            precise float sy = fma(fy, float(h - 1), 0.0) + 0.5;
+#ifdef VIN
+            vec4 c = vec4(f16vec4(texelFetch(rrl_views[0], ivec2(int(sx), int(sy)) + F.corg, 0)));
+#else
+            vec4 c = vec4(C.v[int(sy) * w + int(sx)]);
+#endif
+            precise float l = fma(c.z, 0.25, fma(c.x, 0.25, c.y * 0.5));
+            l = min(max(l, 0.0), 10000.0);
+            precise float v = scale * l;
+            acc += v;
+        }
+        float s = block_sum(acc);
+        if (t == 0u) L.v[gl_WorkGroupID.x] = s;
+        return;
+    }
+    // remaining passes: count c at lum[base], output at lum[base + c]
+    uint c = G, base = 0u;
+    while (c > 1u) {
+        uint g2 = (c + 511u) / 512u;
+        for (uint b = 0u; b < g2; ++b) {
+            precise float acc = 0.0;
+            for (uint i = b * 256u + t; i < c; i += g2 * 256u) acc += L.v[base + i];
+            float s = block_sum(acc);
+            if (t == 0u) L.v[base + c + b] = s;
+        }
+        memoryBarrierBuffer();
+        barrier();
+        base += c;
+        c = g2;
+    }
+    if (t == 0u) {
+        float s = L.v[base];
+        const float AH = 0.23547087609767914;   // exact in f32 (0x3FCE23E8E0000000)
+        float d = max(s, 0.005);
+        float r = rcp_rn(d);
+        precise float q0 = AH * r;
+        precise float res = fma(-q0, d, AH);
+        precise float q = fma(res, r, q0);
+        RF32(F.expo_cur).v[0] = float(h_rz(q));
+    }
+}

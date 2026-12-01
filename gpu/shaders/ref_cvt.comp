@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// f16 <-> f32 copy of n values (mode 0: f16 -> f32, 1: f32 -> f16).
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "osr_common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC { uint64_t src, dst; int n, mode; } p;
+void main() {
+    int i = int(gl_GlobalInvocationID.x);
+    if (i >= p.n) return;
+    if (p.mode == 0) Fa(p.dst).v[i] = float(Ha(p.src).v[i]);
+    else Ha(p.dst).v[i] = float16_t(Fa(p.src).v[i]);
+}

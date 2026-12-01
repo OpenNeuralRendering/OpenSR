@@ -1,0 +1,242 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// RRLite dec0 head (one thread per render pixel): the surfaces the post reads. Numerics of the PTX tail of
+// rrlite_dec0_4x4 (L) / rrlite_dec0_4x4_folded (M): f32 sigmoid 1 / (1 + ex2(-x log2 e)) rounded to f16, softmax of
+// the 3 MV factors in f32, tanh as the PTX expands it in f32 (L) / tanh.approx.f16 (M GRU).
+//   L (FOLDED 0): input = dec0 block output f16 [Hn][Wn][32] logical; Ajab = sig(0, 1, 6), Hidden = tanh(2..5),
+//                 Mvec = softmax(7, 8, 9), Aniso from 10, 11, 12.
+//   M (FOLDED 1): input = E4M3 up output (arena, one plane); Ajab = sig(0, 1, 10), Mvec = softmax(11, 12, 13),
+//                 Aniso from 14, 15, 16; Hidden = GRU: z = sig(c[6 + k]) (f16, through tanh), h = (1 - z) prev +
+//                 z tanh(c[2 + k]), prev = hidp (last frame's hidden at the dilated reprojection, rrl_feat).
+// Stores as the RTX formatted surface stores: Aniso f16 toward zero, Ajab / Mvec UNORM8, Hidden SNORM8.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#ifdef UPFUSE
+// M with E4M3 WMMAs: the dec0 up (rrl_fc.comp FC 3, KIN 64, NOUT 32) runs here from d1 for the group's 16 x 16 pixels
+// (8 x 8 d1 pixels, 4 sub-pixels), no u0 tensor. Same rows as the FC 3: A = the d1 pixel's E4M3 codes (NaN codes -> 0),
+// B = the E4M3 copy of the matrix, bias as the accumulator, one f16 rounding per k32; the head then reads q8h(acc) =
+// e4m3_to_h(h_to_e4m3(acc)) as the FC 3 store + the byte load gave
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_float_e4m3 : require
+#define RRL_FRAME_NO_PUSH
+#endif
+#include "rrl_common.glsl"
+#include "rrl_frame.glsl"
+layout(local_size_x = 16, local_size_y = 16) in;
+#ifdef UPFUSE
+layout(push_constant, scalar) uniform PC {
+    uint64_t frame, d1, wb, wb8;
+    int o_w, o_b;       // byte offsets of dec0.wu / dec0.bu in the blob (wb8: byte i = half i)
+} pc;
+#define RRL_F RrlFrame(pc.frame)
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer RE8 { floate4m3_t v[]; };
+#define MAA coopmat<floate4m3_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MBB coopmat<floate4m3_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define MC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define MH coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+shared uint sa[64 * 16];            // 64 d1 pixels (py * 8 + px) x 64 E4M3 codes in stored order
+#ifdef FAST
+shared uint su[4 * 64 * 8];         // FAST: up output E4M3 [sub-pixel][py * 8 + px][logical channels 0..19, 4 per u32]
+#else
+shared float16_t su[4 * 64 * 32];   // up output [sub-pixel][py * 8 + px][logical channel]
+#endif
+#endif
+
+#include "rrl_head_l.glsl"
+#ifdef FAST
+#include "rrl_head_m.glsl"
+#endif
+
+// tanh.approx.f16 of the RTX 50: an approximation within ~0.01 f16 ulp of tanh, then toward zero; x itself up to
+// 0x1C07, 1 from 8 on. Here: f32 tanh nudged up by 2.5 * 2^-20 (relative) and cut toward zero. Same bits as the
+// measured table on all E4M3 values and their halves (the GRU inputs); 46 of the 65536 f16 inputs differ by 1 ulp.
+float16_t tanh16(float16_t x) {
+    float a = abs(float(x));
+    float16_t r;
+    if (a <= uintBitsToFloat(0x3B80E000u)) r = float16_t(a);                    // f16 0x1C07
+    else if (a >= 8.0) r = float16_t(1.0);
+    else r = min(h_rz(tanh32(a) * uintBitsToFloat(0x3F800014u)), uint16BitsToFloat16(uint16_t(0x3BFFu)));
+    return x < float16_t(0.0) ? -r : r;
+}
+
+
+void main() {
+    RrlFrame F = RRL_F;
+    const int x = int(gl_GlobalInvocationID.x), y = int(gl_GlobalInvocationID.y);
+    const int w = F.render.x, h = F.render.y, Wn = F.net.x, Hn = F.net.y;
+#ifdef UPFUSE
+    {
+        // the group's d1 pixels (8 gx + px, 8 gy + py) are inside d1 (Wn / 2 x Hn / 2): the render size rounded up to 16
+        // is at most the network size
+        const uint tid = gl_LocalInvocationIndex;
+        const int dw = Wn / 2, dh = Hn / 2;
+        {   // one 16-byte load per thread: pixel tid / 4, plane (tid / 2) & 1, half tid & 1
+            const uint pp = tid >> 2u, pl = (tid >> 1u) & 1u, hf = tid & 1u;
+            const int px = 8 * int(gl_WorkGroupID.x) + int(pp & 7u), py = 8 * int(gl_WorkGroupID.y) + int(pp >> 3u);
+            uvec4 q = RU32x4(pc.d1).v[(pl * uint(dw * dh * 32) + uint(py * dw + px) * 32u + 16u * hf) >> 4];
+            uvec4 t = q & 0x7F7F7F7Fu;
+            uvec4 m = ((t + 0x01010101u) & 0x80808080u) >> 7;
+            q &= ~(m * 0xFFu);
+            const uint o = pp * 16u + pl * 8u + hf * 4u;
+            sa[o] = q.x; sa[o + 1u] = q.y; sa[o + 2u] = q.z; sa[o + 3u] = q.w;
+        }
+        barrier();
+        // subgroup sg: rows 16 r .. (r = sg / 2: d1 rows 2 r, 2 r + 1), sub-pixels 2 (sg & 1) + {0, 1}, both channel tiles
+        const uint sg = gl_SubgroupID, r = sg >> 1u;
+#ifdef FAST
+        // FAST (OSR_RRL_FAST=1, RDNA4 element order): out^T = W d1^T (weights as A, the 16 d1 pixels as the B columns),
+        // f32 accumulation, clamp +-448 in f32, one E4M3 rounding 4 channels at a time: lane l holds pixel 16 r + l % 16,
+        // channels 8 (l / 16) + i; only channels 0..16 are read, so the second tile stores just channels 16..19
+        MBB bq[4];
+        [[unroll]] for (int k = 0; k < 4; ++k) coopMatLoad(bq[k], sa, int(r * 256u) + 4 * k, 16, gl_CooperativeMatrixLayoutColumnMajor);
+        const uint ln = gl_SubgroupInvocationID, hh = ln >> 4u, pq = 16u * r + (ln & 15u);
+        [[unroll]] for (int ss = 0; ss < 2; ++ss) {
+            const int sp = 2 * int(sg & 1u) + ss;
+            [[unroll]] for (int nl = 0; nl < 2; ++nl) {
+                const int nt = 2 * sp + nl;
+                MC rr;   // wb = the f32 biases ("bu32")
+                coopMatLoad(rr, RF32(pc.wb).v, pc.o_b / 4 + 16 * nt, 0, gl_CooperativeMatrixLayoutColumnMajor);
+                [[unroll]] for (int k = 0; k < 4; ++k) {
+                    MAA a;
+                    coopMatLoad(a, RE8(pc.wb8).v, pc.o_w / 2 + (16 * nt) * 64 + 16 * k, 64, gl_CooperativeMatrixLayoutRowMajor);
+                    rr = coopMatMulAdd(a, bq[k], rr);
+                }
+                const uint so = (uint(sp) * 64u + pq) * 8u;
+                if (nl == 0) {
+                    [[unroll]] for (int j = 0; j < 2; ++j)
+                        su[so + 2u * hh + uint(j)] = pack32(floate4m3BitsToUintEXT(fe4m3vec4(clamp(vec4(rr[4 * j], rr[4 * j + 1], rr[4 * j + 2], rr[4 * j + 3]), -448.0, 448.0))));
+                } else if (hh == 0u) {
+                    su[so + 4u] = pack32(floate4m3BitsToUintEXT(fe4m3vec4(clamp(vec4(rr[0], rr[1], rr[2], rr[3]), -448.0, 448.0))));
+                }
+            }
+        }
+#else
+        MAA a[4];
+        [[unroll]] for (int k = 0; k < 4; ++k) coopMatLoad(a[k], sa, int(r * 256u) + 4 * k, 16, gl_CooperativeMatrixLayoutRowMajor);
+        [[unroll]] for (int ss = 0; ss < 2; ++ss) {
+            const int sp = 2 * int(sg & 1u) + ss;
+            [[unroll]] for (int nl = 0; nl < 2; ++nl) {
+                const int nt = 2 * sp + nl;
+                MH acc;
+                coopMatLoad(acc, RF16(pc.wb).v, pc.o_b / 2 + 16 * nt, 0, gl_CooperativeMatrixLayoutRowMajor);
+                [[unroll]] for (int kc = 0; kc < 2; ++kc) {
+                    MC rr = MC(acc);
+                    [[unroll]] for (int kk = 0; kk < 2; ++kk) {
+                        MBB b;
+                        coopMatLoad(b, RE8(pc.wb8).v, pc.o_w / 2 + (16 * nt) * 64 + 32 * kc + 16 * kk, 64, gl_CooperativeMatrixLayoutColumnMajor);
+                        rr = coopMatMulAdd(a[2 * kc + kk], b, rr);
+                    }
+                    acc = MH(rr);
+                }
+                coopMatStore(acc, su, sp * 2048 + int(r * 512u) + 16 * nl, 32, gl_CooperativeMatrixLayoutRowMajor);
+            }
+        }
+#endif
+        barrier();
+    }
+    if (x >= w || y >= h) return;
+#else
+    if (x >= w || y >= h) return;
+#endif
+    float16_t c[17];
+#ifdef FAST
+    float cf[17];   // FAST: the up output as f32
+#endif
+#if !FOLDED
+    {   // L: channels 0..15 of the dec0 block output (f16 [Hn][Wn][16]) in two 16-byte loads, 0..12 used
+        RU32x4 D = RU32x4(F.dec0);
+        const uvec4 q0 = D.v[(y * Wn + x) * 2], q1 = D.v[(y * Wn + x) * 2 + 1];
+        float16_t cl[13];
+        for (int k = 0; k < 4; ++k) {
+            f16vec2 a = unpackFloat2x16(q0[k]), b = unpackFloat2x16(q1[k]);
+            cl[2 * k] = a.x; cl[2 * k + 1] = a.y;
+            if (k < 2) cl[8 + 2 * k] = b.x, cl[9 + 2 * k] = b.y;
+        }
+        cl[12] = unpackFloat2x16(q1[2]).x;
+        rrl_head_l(cl, uint(y * w + x), F.k_scale, F.k_tanh, F.aniso, F.ajab, F.mvec, F.hid_cur);
+    }
+#else
+#ifdef UPFUSE
+    {
+        const uint lx = gl_LocalInvocationID.x, ly = gl_LocalInvocationID.y;
+#ifdef FAST
+        const uint b0 = (((ly & 1u) * 2u + (lx & 1u)) * 64u + (ly >> 1u) * 8u + (lx >> 1u)) * 8u;
+        [[unroll]] for (int j = 0; j < 5; ++j) {
+            const vec4 v = vec4(fe4m3vec4(uintBitsToFloate4m3EXT(unpack8(su[b0 + uint(j)]))));
+            [[unroll]] for (int k = 0; k < 4; ++k) if (4 * j + k < 17) cf[4 * j + k] = v[k];
+        }
+#else
+        const uint b0 = ((ly & 1u) * 2u + (lx & 1u)) * 2048u + ((ly >> 1u) * 8u + (lx >> 1u)) * 32u;
+        for (int k = 0; k < 17; ++k) c[k] = q8h(su[b0 + uint(k)]);
+#endif
+    }
+#else
+    RU32 D = RU32(F.dec0);
+    for (int k = 0; k < 17; ++k) {
+        uint o = rrl_aoff(x, y, k, Wn, Hn);
+        c[k] = e4m3_to_h((D.v[o >> 2] >> ((o & 3u) * 8u)) & 255u);
+    }
+#endif
+    const int CA0 = 0, CA1 = 1, CA2 = 10, CM0 = 11, CAN = 14;
+    const uint pix = uint(y * w + x);
+#ifdef FAST
+    // FAST (OSR_RRL_FAST=1, bits free): f32 throughout (no f16 roundings of the sigmoids, GRU in f32), tanh as
+    // 1 - 2 / (e^2a + 1), the stores rounded to nearest (packUnorm4x8 / packSnorm4x8, f16 RN)
+    head_m_px(cf, pix, F);
+    return;
+#endif
+    // Aniso
+    {
+        float u = float(float16_t(clamp(float(c[CAN]), -20.0, 20.0)));
+        float v = float(float16_t(clamp(float(c[CAN + 1]), -20.0, 20.0)));
+        precise float A = F.k_scale * sig16(u);
+        precise float B = F.k_scale * sig16(v);
+        precise float AB = A * B;
+        precise float t = float(c[CAN + 2]) * F.k_tanh;
+        precise float z = AB * tanh32(t);
+        precise float A2 = A * A;
+        precise float B2 = B * B;
+        RF16x4(F.aniso).v[pix] = f16vec4(h_rz(A2), h_rz(B2), h_rz(z), float16_t(0.0));
+    }
+    // Ajab (gates)
+    {
+        float g0 = sig16(float(c[CA0])), g1 = sig16(float(c[CA1])), g2 = sig16(float(c[CA2]));
+        RU32(F.ajab).v[pix] = unorm8_rtx(g0) | (unorm8_rtx(g1) << 8) | (unorm8_rtx(g2) << 16);
+    }
+    // Mvec (softmax of 3)
+    {
+        float a = float(c[CM0]), b = float(c[CM0 + 1]), d = float(c[CM0 + 2]);
+        float m = max(max(a, b), d);
+        precise float ea = exp2((a - m) * LOG2E);
+        precise float eb = exp2((b - m) * LOG2E);
+        precise float ed = exp2((d - m) * LOG2E);
+        precise float s = ed + (ea + eb);
+        precise float r = 1.0 / s;
+        precise float pa = ea * r;
+        precise float pb = eb * r;
+        precise float pd = ed * r;
+        RU32(F.mvec).v[pix] = unorm8_rtx(pa) | (unorm8_rtx(pb) << 8) | (unorm8_rtx(pd) << 16);
+    }
+    // Hidden
+    float hv[4];
+#if FOLDED
+    f16vec4 prev = F.reset != 0 ? f16vec4(0.0) : RF16x4(F.hidp).v[pix];
+    for (int k = 0; k < 4; ++k) {
+        precise float16_t hz = float16_t(0.5) * c[6 + k];
+        precise float16_t zz = fma(float16_t(0.5), tanh16(hz), float16_t(0.5));
+        precise float16_t om = float16_t(1.0) - zz;
+        precise float16_t t1 = om * prev[k];
+        precise float16_t t2 = zz * tanh16(c[2 + k]);
+        precise float16_t hn = t1 + t2;
+        hv[k] = float(hn);
+    }
+#else
+    for (int k = 0; k < 4; ++k) hv[k] = tanh32(float(c[2 + k]));
+#endif
+    uint hw = 0u;
+    for (int k = 0; k < 4; ++k) hw |= (uint(snorm8_rtx(hv[k])) & 255u) << (8 * k);
+    RU32(F.hid_cur).v[pix] = hw;
+#endif
+}

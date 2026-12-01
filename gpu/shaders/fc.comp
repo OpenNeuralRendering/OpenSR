@@ -1,0 +1,102 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Per-pixel linear layer with cooperative matrices (merge 2x2, up-projection, pdl head): out = W in + b.
+// SG subgroups of 16 pixels; the A tile is staged in shared memory (f16) with the gather of the mode:
+// MODE 0 plain (pixel (x, y) of the input), 1 merge (k = (2dy + dx) * K/4 + c from pixel (2x + dx, 2y + dy)).
+// OMODE 0 plain (n < N_OUT kept), 1 up (n = pos * N/4 + c to pixel (2x + dx, 2y + dy) of a 2 gw wide grid).
+// W: f16 [N][K] row-major (N a multiple of 16, padded rows zero), b: f32 [N].
+// HILO: the A tile as an f16 pair hi + lo (two MMAs, ~f32 products); IN32 / OUT32: f32 input / output tensor.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
+#include "osr_common.glsl"
+layout(local_size_x = 32 * SG) in;
+
+#define MA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define MC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+
+layout(push_constant) uniform PC {
+    uint64_t in_, w, b, out_;
+    int gw, gh, in_w, in_cs;
+    int n_out, out_cs, pad0, pad1;
+} p;
+
+shared float16_t at[SG * 16 * K];
+#ifdef HILO
+shared float16_t atl[SG * 16 * K];
+#endif
+shared float st[SG * 256];
+
+void main() {
+    uint s = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    int T = p.gw * p.gh;
+    int t0 = (int(gl_WorkGroupID.x) * SG + int(s)) * 16;
+#ifdef IN32
+    Fa IN = Fa(p.in_);
+#else
+    ActA IN = ActA(p.in_);
+#endif
+    for (int e = int(lane); e < 16 * K; e += 32) {
+        int tt = e / K, k = e % K, t = t0 + tt;
+        float v = 0.0;
+        if (t < T) {
+            int x = t % p.gw, y = t / p.gw, c = k;
+#if MODE == 1
+            int C4 = K / 4, pos = k / C4;
+            c = k % C4;
+            x = 2 * x + (pos & 1);
+            y = 2 * y + (pos >> 1);
+#endif
+            v = float(IN.v[(y * p.in_w + x) * p.in_cs + c]);
+        }
+        at[(s * 16 + tt) * K + k] = float16_t(v);
+#ifdef HILO
+        atl[(s * 16 + tt) * K + k] = float16_t(v - float(float16_t(v)));
+#endif
+    }
+    subgroupMemoryBarrierShared();
+    Ha W = Ha(p.w);
+    Fa B = Fa(p.b);
+#ifdef OUT16
+    Ha OUT = Ha(p.out_);
+#define TOOUT(x) float16_t(x)
+#elif defined(OUT32)
+    Fa OUT = Fa(p.out_);
+#define TOOUT(x) (x)
+#else
+    ActA OUT = ActA(p.out_);
+#define TOOUT(x) TOACT(x)
+#endif
+    for (int n0 = 0; n0 < N; n0 += 16) {
+        MC r = MC(0.0);
+        [[unroll]] for (int k = 0; k < K; k += 16) {
+            MA a;
+            MB bm;
+            coopMatLoad(a, at, s * 16 * K + k, K, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(bm, W.v, n0 * K + k, K, gl_CooperativeMatrixLayoutColumnMajor);
+            r = coopMatMulAdd(a, bm, r);
+#ifdef HILO
+            coopMatLoad(a, atl, s * 16 * K + k, K, gl_CooperativeMatrixLayoutRowMajor);
+            r = coopMatMulAdd(a, bm, r);
+#endif
+        }
+        coopMatStore(r, st, s * 256, 16, gl_CooperativeMatrixLayoutRowMajor);
+        subgroupMemoryBarrierShared();
+        for (int e = int(lane); e < 256; e += 32) {
+            int t = t0 + (e >> 4), n = n0 + (e & 15);
+            if (t >= T || n >= p.n_out) continue;
+            float v = st[s * 256 + e] + B.v[n];
+            int x = t % p.gw, y = t / p.gw;
+#if OMODE == 1
+            int C4 = N / 4, pos = n / C4;
+            OUT.v[((2 * y + (pos >> 1)) * 2 * p.gw + 2 * x + (pos & 1)) * p.out_cs + n % C4] = TOOUT(v);
+#else
+            OUT.v[(y * p.gw + x) * p.out_cs + n] = TOOUT(v);
+#endif
+        }
+        subgroupMemoryBarrierShared();
+    }
+}

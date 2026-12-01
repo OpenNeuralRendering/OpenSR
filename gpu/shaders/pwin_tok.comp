@@ -1,0 +1,474 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// One PaddedWindow block (preset K) of a low resolution layer (softcap attention, MODE 0: plain input and output)
+// split over 4 workgroups per window: workgroup z = token block tb (tokens 16 tb .. 16 tb + 15). Every workgroup
+// stages and normalises the whole window and computes K and V of all 64 tokens (the attention needs them); Q, scores,
+// softmax, P V, Wo, the MLP and the output are only its 16 tokens. Every output tile is the same chain of products in
+// the same order as pwin_block.comp (same layouts and transposed products as there), so the result is the same bits.
+// These layers (enc3, enc4, dec5, dec4, dec3) have 4-54 windows for 64 CUs: one window's latency is the layer's time.
+// Waves: NW (>= NT); wave w owns output tile j = w (x1 accumulator, Wo, W2, output). Per head: projections spread
+// over the waves (2 Q tiles, 8 K, 8 V), scores on 4 waves, softmax and P V on 2 (as pwin_block's two halves), Wo on
+// all; no barrier at the end of a head. MLP: every hidden 16-neuron tile at once (spread over the waves), one barrier, then each wave's W2 chain.
+// OBUF: the heads' O come from pwin_head.comp (obuf); here only Wo, the MLP and the output (same chain of products).
+// Defines: C, H, NW; MODE 0 plain input, 2 decoder (FUSE_UP with CIN: up projection + skip); FUSE_MERGE with NOUT.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+#include "osr_common.glsl"
+#if NW < C / 16
+#error NW must cover the C / 16 output tiles
+#endif
+layout(local_size_x = 32 * NW) in;
+
+#define X (32 * H)
+#define NT (C / 16)
+#define NTH (32 * NW)
+#define MA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define MC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define MH coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define RM gl_CooperativeMatrixLayoutRowMajor
+#define CM gl_CooperativeMatrixLayoutColumnMajor
+#if MODE == 2
+#define FRAG_IX 1
+#endif
+#define FRAG_NO_SCRATCH 1
+#include "osr_frag.glsl"
+
+layout(push_constant) uniform PC {
+    uint64_t in_, skip, out_, wb;
+    int w, h, sx, sy;
+    int o_qkv, o_wo, o_w1, o_w2;
+    int o_tab, o_bo, o_b1, o_b2;
+    int o_we, o_be, o_g1, o_g2;
+    uint64_t out2;
+    int o_wf, o_bf, o_wp, o_bp;
+#ifdef OBUF
+    uint64_t obuf, xbuf;
+#endif
+} p;
+
+// layouts of pwin_block.comp: an in 16x16 tiles of 512 B (row stride 32 B); [64][32] head buffers as tiles T32;
+// V column-major tiles VT
+#define AN(q, c) ((((q) >> 4) * 16 * C) + (((c) >> 4) * 256) + (((q) & 15) * 16) + ((c) & 15))
+#define TOK(i) (((int(i) / (16 * C)) << 4) + ((int(i) >> 4) & 15))
+#define T32(tb_, nt_) (int(tb_) * 512 + int(nt_) * 256)
+#define VT(tb_, nt_) (int(tb_) * 512 + int(nt_) * 256)
+#define AM(m, k) ((((k) >> 4) * 256) + (m) * 16 + ((k) & 15))      // 16-row A operand (up input, merge)
+
+shared float16_t an[64 * C];          // input tokens, then normalised; own block then x1
+#ifndef OBUF
+shared float16_t qs[512];             // Q of this head, own tokens (2 tiles)
+shared float16_t ks[2048];            // K of this head, 64 tokens
+shared float16_t vs[2048];            // V of this head, 64 tokens (column-major tiles)
+shared float16_t ph[16 * 64];         // P [16][64]
+shared float16_t oh[512];             // O [16][32]
+#endif
+// sf: weights [16][64] (f32); output staging (256 per wave of an output tile, j < NT) and merge staging (256 per
+// wave with a merge tile, wv < NOUT / 16): only those waves use it
+#define SFW (NT > 4 ? NT : 4)
+#ifdef FUSE_MERGE
+#define SFM (NW < NOUT / 16 ? NW : NOUT / 16)
+#else
+#define SFM SFW
+#endif
+shared float sf[(SFM > SFW ? SFM : SFW) * 256];
+shared float16_t hd[16 * 4 * C];      // MLP hidden of the 16 tokens, 16-neuron tiles of 256 (row stride 16)
+shared float rs[64];
+
+const float CAP = 21.640625;
+
+void main() {
+    uint tid = gl_LocalInvocationIndex, wv = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    int wx = int(gl_WorkGroupID.x), wy = int(gl_WorkGroupID.y), tb = int(gl_WorkGroupID.z);
+    bool own = int(wv) < NT;                     // uniform per wave
+    int j = int(wv);
+#if defined(OBUF) && !defined(NOWOPF)
+    // B01: the first WOP (O, Wo) tile pairs of the Wo products loaded before the staging (they depend on nothing
+    // staged here), so their latency hides under the staging's; the barrier after the staging waits only for LDS
+#define WOP (2 * H < 8 ? 2 * H : 8)
+    MA oa_[WOP];
+    MB wo_[WOP];
+    if (own) {
+        uint win0 = gl_WorkGroupID.y * uint((p.w + p.sx + 7) / 8) + gl_WorkGroupID.x;
+        [[unroll]] for (int e = 0; e < WOP; ++e) {
+            int hh = e >> 1, k = e & 1;
+            coopMatLoad(oa_[e], Ha(p.obuf).v, ((win0 * uint(H) + uint(hh)) * 4u + uint(tb)) * 512u + uint(256 * k), 16, RM);
+            coopMatLoad(wo_[e], Ha(p.wb).v, p.o_wo / 2 + (16 * j) * X + 32 * hh + 16 * k, X, CM);
+        }
+    }
+#endif
+    // 1. staging: the whole window, 8 channels (16 bytes) per load
+#ifdef OBUF
+    // only the own block: MODE 0 from the input, MODE 2 the up + skip pwin_head.comp stored (xbuf, layout of an)
+    {
+#if MODE == 2
+        U4a X8 = U4a(p.xbuf);
+        uint wbase = (gl_WorkGroupID.y * uint((p.w + p.sx + 7) / 8) + gl_WorkGroupID.x) * uint(8 * C) + uint(2 * C * tb);
+        for (uint i = tid; i < uint(2 * C); i += NTH) {
+            uvec4 d = X8.v[wbase + i];
+            ST8(an, 16 * C * tb + 8 * int(i), d);
+        }
+#else
+        U4a IN8 = U4a(p.in_);
+        for (uint i = tid; i < uint(2 * C); i += NTH) {
+            int q = 16 * tb + int(i) / (C / 8), c8 = int(i) % (C / 8);
+            int Xi = 8 * wx + (q & 7) - p.sx, Yi = 8 * wy + (q >> 3) - p.sy;
+            uvec4 d = IN8.v[(reflect_i(Yi, p.h) * p.w + reflect_i(Xi, p.w)) * (C / 8) + c8];
+            ST8(an, AN(q, 8 * c8), d);
+        }
+#endif
+    }
+#elif MODE == 2
+    // decoder: the up projection of the window's 4x4 low resolution pixels (pwin_block FUSE_UP: same products, order
+    // and roundings) + the skip; every workgroup does the whole window (K and V need all 64 tokens)
+    {
+        int bx = 4 * wx - p.sx / 2, by = 4 * wy - p.sy / 2;
+        U4a LO8 = U4a(p.in_), SK8 = U4a(p.skip);
+        [[unroll]] for (int it = 0; it < (2 * CIN + NTH - 1) / NTH; ++it) {
+            uint i = (tid + uint(it * NTH)) % uint(2 * CIN);
+            int m = int(i) / (CIN / 8), k8 = int(i) % (CIN / 8);
+            int lx = reflect_i(bx + (m & 3), p.w / 2), ly = reflect_i(by + (m >> 2), p.h / 2);
+            uvec4 d = LO8.v[(ly * (p.w / 2) + lx) * (CIN / 8) + k8];
+            ST8(hd, AM(m, 8 * k8), d);
+        }
+        [[unroll]] for (int it = 0; it < (8 * C + NTH - 1) / NTH; ++it) {
+            // B02: spare threads repeat a vector (same value to the same place): no load behind a branch
+            uint i = (tid + uint(it * NTH)) % uint(8 * C);
+            int q = int(i) / (C / 8), c8 = int(i) % (C / 8);
+            int Xi = 8 * wx + (q & 7) - p.sx, Yi = 8 * wy + (q >> 3) - p.sy;
+            uvec4 d = SK8.v[(reflect_i(Yi, p.h) * p.w + reflect_i(Xi, p.w)) * (C / 8) + c8];
+            ST8(an, AN(q, 8 * c8), d);
+        }
+#if OSR_FRAG
+        FRAG_IX_FILL(tid, NTH)
+#endif
+        barrier();
+        Ha WU = Ha(p.wb);
+        Fa UB = Fa(p.wb + p.o_bf);
+        for (int n0 = 16 * int(wv); n0 < 4 * C; n0 += 16 * NW) {
+            float ub = UB.v[n0 + int(lane & 15u)];
+            MC r = MC(0.0);
+#ifndef NOUPPF
+            // B05: the up weight tiles of this pass loaded together before the products (the compiler otherwise
+            // waits for each load right before its product); subgroupBarrier keeps them there. Same products, order
+            MB wu_[CIN / 16];
+            [[unroll]] for (int k = 0; k < CIN; k += 16) coopMatLoad(wu_[k / 16], WU.v, p.o_wf / 2 + n0 * CIN + k, CIN, CM);
+            subgroupBarrier();
+            [[unroll]] for (int k = 0; k < CIN; k += 16) {
+                MA a;
+                coopMatLoad(a, hd, AM(0, k), 16, RM);
+                r = coopMatMulAdd(a, wu_[k / 16], r);
+            }
+#else
+            [[unroll]] for (int k = 0; k < CIN; k += 16) {
+                MA a;
+                MB b;
+                coopMatLoad(a, hd, AM(0, k), 16, RM);
+                coopMatLoad(b, WU.v, p.o_wf / 2 + n0 * CIN + k, CIN, CM);
+                r = coopMatMulAdd(a, b, r);
+            }
+#endif
+            {   // A4-02: the up tile's elements straight off the accumulator (lane l holds outputs n0 + (l & 15), low
+                // resolution pixels m = 8 (l >> 4) .. + 7: one channel c, tokens at fixed offsets), the same f32 add,
+                // roundings and skip add per element as the staged loop it replaces; one lane per element
+                int n = n0 + int(lane & 15u), pos = n / C, c = n % C;
+                int q0 = 32 * int(lane >> 4) + 8 * (pos >> 1) + (pos & 1);
+#if OSR_FRAG
+                FRAG_IDX(ix)
+#endif
+                [[unroll]] for (int i = 0; i < 8; ++i) {
+#if OSR_FRAG   // the element's own row m (any layout)
+                    const int m = int(ix[i]) >> 4;
+                    int q = 32 * (m >> 3) + 8 * (pos >> 1) + (pos & 1) + 16 * ((m & 7) >> 2) + 2 * (m & 3);
+#else
+                    int q = q0 + 16 * (i >> 2) + 2 * (i & 3);         // token of pixel m = 8 (l >> 4) + i
+#endif
+                    float u = r[i] + ub;
+#ifndef IN32
+                    u = float(TOACT(u));
+#endif
+                    int x = AN(q, c);
+                    an[x] = float16_t(u + float(an[x]));
+                }
+            }
+        }
+    }
+#else
+    {
+        U4a IN8 = U4a(p.in_);
+        [[unroll]] for (int it = 0; it < (8 * C + NTH - 1) / NTH; ++it) {
+            // B02: spare threads repeat a vector (same value to the same place): no load behind a branch
+            uint i = (tid + uint(it * NTH)) % uint(8 * C);
+            int q = int(i) / (C / 8), c8 = int(i) % (C / 8);
+            int Xi = 8 * wx + (q & 7) - p.sx, Yi = 8 * wy + (q >> 3) - p.sy;
+            uvec4 d = IN8.v[(reflect_i(Yi, p.h) * p.w + reflect_i(Xi, p.w)) * (C / 8) + c8];
+            ST8(an, AN(q, 8 * c8), d);
+        }
+    }
+#endif
+#if defined(OBUF) && !defined(NOWOPF)
+    controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+#else
+    barrier();
+#endif
+#ifdef OBUF
+    MC acc = MC(0.0);
+    if (own) {
+        MC b;
+        coopMatLoad(b, Fa(p.wb + p.o_bo).v, 16 * j, 0, RM);
+        MH t;
+        coopMatLoad(t, an, AN(16 * tb, 16 * j), 16, RM);
+        acc = MC(t) + b;
+        Ha W = Ha(p.wb), O = Ha(p.obuf);
+        uint win = gl_WorkGroupID.y * uint((p.w + p.sx + 7) / 8) + gl_WorkGroupID.x;   // gx of the host
+        [[unroll]] for (int hh = 0; hh < H; ++hh) {
+            [[unroll]] for (int k = 0; k < 2; ++k) {
+                MA a;
+                MB b;
+#ifndef NOWOPF
+                if (2 * hh + k < WOP) {
+                    a = oa_[min(2 * hh + k, WOP - 1)];
+                    b = wo_[min(2 * hh + k, WOP - 1)];
+                } else
+#endif
+                {
+                    coopMatLoad(a, O.v, ((win * uint(H) + uint(hh)) * 4u + uint(tb)) * 512u + uint(256 * k), 16, RM);
+                    coopMatLoad(b, W.v, p.o_wo / 2 + (16 * j) * X + 32 * hh + 16 * k, X, CM);
+                }
+                acc = coopMatMulAdd(a, b, acc);
+            }
+        }
+    }
+    Ha W = Ha(p.wb);
+#else
+    if (tid < 64) {
+        float ss = 0.0;
+        [[unroll]] for (int c = 0; c < C; ++c) { float v = float(an[AN(int(tid), c)]); ss += v * v; }   // B02: loads issued together
+        rs[tid] = inversesqrt(ss / float(C));
+    }
+    // x1 accumulator of tile j starts as the input + bo
+    MC acc = MC(0.0);
+    if (own) {
+        MC b;
+        coopMatLoad(b, Fa(p.wb + p.o_bo).v, 16 * j, 0, RM);
+        MH t;
+        coopMatLoad(t, an, AN(16 * tb, 16 * j), 16, RM);
+        acc = MC(t) + b;
+    }
+    barrier();
+    [[unroll]] for (int it = 0; it < 64 * C / NTH; ++it) {   // B02: constant trip count (64 C is a multiple of NTH)
+        uint i = tid + uint(it * NTH);
+        an[i] = float16_t(float(an[i]) * rs[TOK(i)]);
+    }
+    barrier();
+
+    Ha W = Ha(p.wb);
+    for (int hh = 0; hh < H; ++hh) {
+        // projections: tiles 0, 1 = Q of the own block; 2..9 = K, 10..17 = V of block u >> 1, columns 16 (u & 1)
+        // (Q^T and K^T as pwin_block TR; V as A2-03b)
+        for (int t = int(wv); t < 18; t += NW) {
+            int pr = t < 2 ? 0 : (t < 10 ? 1 : 2);
+            int u = t < 2 ? t : (t - 2) & 7;
+            int bk = t < 2 ? tb : u >> 1, nt = u & 1;
+            int row0 = pr * X + 32 * hh + 16 * nt;
+            MC r = MC(0.0);
+            if (pr < 2) {
+                [[unroll]] for (int k = 0; k < NT; ++k) {
+                    MA a;
+                    MB b;
+                    coopMatLoad(a, W.v, p.o_qkv / 2 + row0 * C + 16 * k, C, RM);
+                    coopMatLoad(b, an, AN(16 * bk, 16 * k), 16, CM);
+                    r = coopMatMulAdd(a, b, r);
+                }
+                if (pr == 0) coopMatStore(MH(r), qs, 256 * nt, 16, CM);
+                else coopMatStore(MH(r), ks, T32(bk, nt), 16, CM);
+            } else {
+                [[unroll]] for (int k = 0; k < NT; ++k) {
+                    MA a;
+                    MB b;
+                    coopMatLoad(a, an, AN(16 * bk, 16 * k), 16, RM);
+                    coopMatLoad(b, W.v, p.o_qkv / 2 + row0 * C + 16 * k, C, CM);
+                    r = coopMatMulAdd(a, b, r);
+                }
+                coopMatStore(MH(r), vs, VT(bk, nt), 16, CM);
+            }
+        }
+        barrier();
+        // S = Q K^T (log2 units) + table, soft-capped weights on the accumulator (A3-03): waves 0..3, key tile nt = wave
+        if (wv < 4u) {
+            int nt = int(wv);
+            MC r = MC(0.0);
+            [[unroll]] for (int k = 0; k < 2; ++k) {
+                MA a;
+                MB b;
+                coopMatLoad(a, qs, 256 * k, 16, RM);
+                coopMatLoad(b, ks, T32(nt, k), 16, CM);
+                r = coopMatMulAdd(a, b, r);
+            }
+            MC tbl;
+            coopMatLoad(tbl, Fa(p.wb + p.o_tab).v, (hh * 64 + 16 * tb) * 64 + 16 * nt, 64, RM);
+            r = r + tbl;
+            const float C3 = float(uint16BitsToFloat16(uint16_t(0x91D5))), D = float(uint16BitsToFloat16(uint16_t(0xC50D)));
+            for (int i = 0; i < r.length(); ++i) {
+                float z = clamp(r[i], -CAP, CAP);
+                r[i] = exp2(z + C3 * z * z * z + D);
+            }
+            coopMatStore(r, sf, 16 * nt, 64, RM);
+        }
+        barrier();
+        // softmax: waves 0, 1 = the two halves of pwin_block (lane l < 16 sums row 8 half + (l >> 1), keys
+        // (l & 1) * 32 + ((i + l) & 31); lanes 16..31 repeat it), P = f16(w * inv) 8 keys per lane and pass
+        if (wv < 2u) {
+            int r = 8 * int(wv) + int(lane >> 1) % 8;
+            int k0 = int(lane & 1u) * 32;
+            float sum = 0.0;
+            [[unroll]] for (int i = 0; i < 32; ++i) sum += sf[r * 64 + k0 + ((i + int(lane)) & 31)];
+            sum += subgroupShuffleXor(sum, 1u);
+            float inv = 1.0 / sum;
+            [[unroll]] for (int t = 0; t < 2; ++t) {
+                int ch = int(lane) + 32 * t, rr = ch >> 3, kk = 8 * (ch & 7);
+                float iv = subgroupShuffle(inv, uint(2 * rr));
+                int e0 = (8 * int(wv) + rr) * 64 + kk;
+                uvec4 d = PK8(sf[e0] * iv, sf[e0 + 1] * iv, sf[e0 + 2] * iv, sf[e0 + 3] * iv, sf[e0 + 4] * iv, sf[e0 + 5] * iv, sf[e0 + 6] * iv, sf[e0 + 7] * iv);
+                ST8(ph, e0, d);
+            }
+        }
+        barrier();
+        // O^T = V^T P^T: waves 0, 1, channel tile nt = wave
+        if (wv < 2u) {
+            int nt = int(wv);
+            MC o = MC(0.0);
+            [[unroll]] for (int k = 0; k < 4; ++k) {
+                MA a;
+                MB b;
+                coopMatLoad(a, vs, VT(k, nt), 16, RM);
+                coopMatLoad(b, ph, 16 * k, 64, CM);
+                o = coopMatMulAdd(a, b, o);
+            }
+            coopMatStore(MH(o), oh, 256 * nt, 16, CM);
+        }
+        barrier();
+        // x1 += O_h Wo[:, 32h..32h+31]^T. No barrier after: the next head's projections write only qs/ks/vs (read
+        // above before the last two barriers); oh is written again after the next projections' barrier
+        if (own) {
+            [[unroll]] for (int k = 0; k < 2; ++k) {
+                MA a;
+                MB b;
+                coopMatLoad(a, oh, 256 * k, 16, RM);
+                coopMatLoad(b, W.v, p.o_wo / 2 + (16 * j) * X + 32 * hh + 16 * k, X, CM);
+                acc = coopMatMulAdd(a, b, acc);
+            }
+        }
+    }
+#endif
+
+    // MLP: x1 (f16) of the own block into an, acc += b2
+    if (own) {
+        coopMatStore(MH(acc), an, AN(16 * tb, 16 * j), 16, RM);
+        MC b;
+        coopMatLoad(b, Fa(p.wb + p.o_b2).v, 16 * j, 0, RM);
+        acc += b;
+    }
+#ifndef NOW2RING
+#ifndef PD
+#define PD 8
+#endif
+    MB w2r[PD];
+    barrier();
+    if (own)
+        [[unroll]] for (int i = 0; i < PD; ++i) coopMatLoad(w2r[i], W.v, p.o_w2 / 2 + (16 * j) * (4 * C) + 16 * i, 4 * C, CM);
+#else
+    barrier();
+#endif
+    // every hidden tile h^T = W1 x1^T (+ b1, GELU), tiles nb = wave, wave + NW, ..
+    for (int nb = int(wv); nb < 4 * C / 16; nb += NW) {
+        MC r = MC(0.0);
+        [[unroll]] for (int k = 0; k < NT; ++k) {
+            MA a;
+            MB b;
+            coopMatLoad(a, W.v, p.o_w1 / 2 + (16 * nb) * C + 16 * k, C, RM);
+            coopMatLoad(b, an, AN(16 * tb, 16 * k), 16, CM);
+            r = coopMatMulAdd(a, b, r);
+        }
+        MC bt;
+        coopMatLoad(bt, Fa(p.wb + p.o_b1).v, 16 * nb, 0, CM);
+        r = r + bt;
+        for (int i = 0; i < r.length(); ++i) r[i] = gelu_poly(r[i]);
+        coopMatStore(MH(r), hd, 256 * nb, 16, CM);
+    }
+    barrier();
+    if (own) {
+        // out = x1 + b2 + W2 gelu(..), neuron tiles in order (as the chunks of pwin_block)
+#ifndef NOW2RING
+        // B01: W2 tiles PD ahead in a register ring, the first PD issued before the hidden tiles (the weights
+        // depend on nothing): one load latency for the whole chain instead of one per 4 tiles
+        [[unroll]] for (int nb = 0; nb < 4 * C / 16; ++nb) {
+            MA a;
+            coopMatLoad(a, hd, 256 * nb, 16, RM);
+            acc = coopMatMulAdd(a, w2r[nb % PD], acc);
+            if (nb + PD < 4 * C / 16) coopMatLoad(w2r[nb % PD], W.v, p.o_w2 / 2 + (16 * j) * (4 * C) + 16 * (nb + PD), 4 * C, CM);
+        }
+#else
+        // W2 tile loaded one ahead
+        MB bn;
+        coopMatLoad(bn, W.v, p.o_w2 / 2 + (16 * j) * (4 * C), 4 * C, CM);
+        for (int nb = 0; nb < 4 * C / 16; ++nb) {
+            MB b = bn;
+            int nn = min(nb + 1, 4 * C / 16 - 1);
+            coopMatLoad(bn, W.v, p.o_w2 / 2 + (16 * j) * (4 * C) + 16 * nn, 4 * C, CM);
+            MA a;
+            coopMatLoad(a, hd, 256 * nb, 16, RM);
+            acc = coopMatMulAdd(a, b, acc);
+        }
+#endif
+        // output: tokens inside the image, 8 channels per lane (16-byte stores), staging in sf
+        coopMatStore(acc, sf, 256 * j, 16, RM);
+        subgroupBarrier();
+        int r8 = int(lane >> 1), c8 = int(lane & 1u);
+        int q = 16 * tb + r8, c = 16 * j + 8 * c8;
+        uint e0 = uint(256 * j + 16 * r8 + 8 * c8);
+        float v0 = sf[e0], v1 = sf[e0 + 1], v2 = sf[e0 + 2], v3 = sf[e0 + 3], v4 = sf[e0 + 4], v5 = sf[e0 + 5], v6 = sf[e0 + 6], v7 = sf[e0 + 7];
+        uvec4 d = PK8(v0, v1, v2, v3, v4, v5, v6, v7);
+        int Xi = 8 * wx + (q & 7) - p.sx, Yi = 8 * wy + (q >> 3) - p.sy;
+#ifdef FUSE_MERGE
+        // an is free after the MLP (the last barrier came after every W1 read): merge A row of this token's 2x2 group
+        ST8(an, AM((((q >> 4) << 2) + ((q & 7) >> 1)), (((q >> 3) & 1) * 2 + (q & 1)) * C + c), d);
+#endif
+        if (Xi >= 0 && Yi >= 0 && Xi < p.w && Yi < p.h) U4a(p.out_ + uint64_t(uint((Yi * p.w + Xi) * C + c) * 2u)).v[0] = d;
+    }
+#ifdef FUSE_MERGE
+    barrier();
+    // merge 2x2 (pwin_block FUSE_MERGE: same products and order) of the 16 groups of the window; rows 4 tb .. 4 tb + 3
+    // are this workgroup's (the other rows of the A tile hold stale values and are not stored: rows are independent)
+    {
+        Ha WF = Ha(p.wb);
+        Fa MBIAS = Fa(p.wb + p.o_bf);
+        int bx = 4 * wx - p.sx / 2, by = 4 * wy - p.sy / 2;
+        for (int n0 = 16 * int(wv); n0 < NOUT; n0 += 16 * NW) {
+            MC r = MC(0.0);
+            [[unroll]] for (int k = 0; k < 4 * C; k += 16) {
+                MA a;
+                MB b;
+                coopMatLoad(a, an, AM(0, k), 16, RM);
+                coopMatLoad(b, WF.v, p.o_wf / 2 + n0 * 4 * C + k, 4 * C, CM);
+                r = coopMatMulAdd(a, b, r);
+            }
+            coopMatStore(r, sf, wv * 256, 16, RM);
+            subgroupBarrier();
+            int m = int(lane >> 1), n = n0 + 8 * int(lane & 1u);
+            int px = bx + (m & 3), py = by + (m >> 2);
+            uint e0 = wv * 256u + uint(16 * m + (n - n0));
+            if ((m >> 2) == tb && px >= 0 && py >= 0 && px < p.w / 2 && py < p.h / 2)
+                U4a(p.out2 + uint64_t(uint((py * (p.w / 2) + px) * NOUT + n) * 2u)).v[0] = PK8(sf[e0] + MBIAS.v[n], sf[e0 + 1] + MBIAS.v[n + 1],
+                    sf[e0 + 2] + MBIAS.v[n + 2], sf[e0 + 3] + MBIAS.v[n + 3], sf[e0 + 4] + MBIAS.v[n + 4],
+                    sf[e0 + 5] + MBIAS.v[n + 5], sf[e0 + 6] + MBIAS.v[n + 6], sf[e0 + 7] + MBIAS.v[n + 7]);
+            subgroupBarrier();
+        }
+    }
+#endif
+}

@@ -1,0 +1,41 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// v1 reference kernel (FP32): the padded window grid of one layer (pw x ph pixels, C channels), pixel (X, Y) of the
+// grid = image pixel (X - sx, Y - sy), mirrored outside (|i|, then 2n - 2 - i).
+// mode 0: copy of the layer input x (w x h, in_cs channels per pixel)
+// mode 1: enc0 embedding, relu(We x16 + be) (16 -> 32)
+// mode 2: decoder, up-projected low-res tensor U (2 (w/2) wide) mirrored at low resolution keeping the sub-pixel
+//         position, plus the skip (w x h, skip_cs) mirrored at full resolution (docs/FASE2-K.md section 5)
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "osr_common.glsl"
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PC {
+    uint64_t in_, skip, we, be, out_;
+    int w, h, C, in_cs;
+    int pw, ph, sx, sy;
+    int mode, skip_cs;
+} p;
+
+void main() {
+    int i = int(gl_GlobalInvocationID.x);
+    if (i >= p.pw * p.ph * p.C) return;
+    int c = i % p.C, pix = i / p.C;
+    int X = pix % p.pw - p.sx, Y = pix / p.pw - p.sy;
+    float v;
+    if (p.mode == 2) {
+        int ux = 2 * reflect_i(X >> 1, p.w / 2) + (X & 1), uy = 2 * reflect_i(Y >> 1, p.h / 2) + (Y & 1);
+        v = Fa(p.in_).v[(uy * 2 * (p.w / 2) + ux) * p.in_cs + c]
+          + Fa(p.skip).v[(reflect_i(Y, p.h) * p.w + reflect_i(X, p.w)) * p.skip_cs + c];
+    } else {
+        int base = (reflect_i(Y, p.h) * p.w + reflect_i(X, p.w)) * p.in_cs;
+        if (p.mode == 1) {
+            float s = Fa(p.be).v[c];
+            for (int k = 0; k < 16; ++k) s += Fa(p.we).v[c * 16 + k] * Fa(p.in_).v[base + k];
+            v = max(s, 0.0);
+        } else {
+            v = Fa(p.in_).v[base + c];
+        }
+    }
+    Fa(p.out_).v[i] = v;
+}

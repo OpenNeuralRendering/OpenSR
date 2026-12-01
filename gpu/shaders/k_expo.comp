@@ -1,0 +1,72 @@
+#version 460
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Preset K exposure: the slots the hand hiluma kernels read, wired as the DLL's host does it, and the DLL's auto
+// exposure for K (AutoExposure flag with HDR colour). Read from the host x86 (Evaluate, the exposure wrapper, the
+// builders of the hiluma parameters, ProcessAutoExposure) and the PTX of cuda_luma_convert / cuda_reduce_sum /
+// cuda_auto_exposure_copy (researcher C, opt-loop 2026-11-15 C-02 / C-03).
+//
+// expo f32 slots: [0] texA, [1] prevA, [2] texB (input kernel); [3] texA, [4] prevA (output kernel); [5] the game's
+// exposure texture as ingested (osr_ingest mode 3, 0 when absent); [6] auto exposure; [7] texA of the last frame.
+// mode 0  luma: one thread per sample of a w2 x h2 grid over the render colour (nearest texel),
+//         ln(Y / pre + 1e-6) / (w2 h2), Y = 0.25 R + 0.5 G + 0.25 B (0 when Y <= 0 or not finite), per workgroup sums
+// mode 1  (one workgroup) [6] = a / (1 - a) * exp(-sum), a = 0.18
+// mode 2  (one thread) A = B = source (0 none, 1 game texture, 2 auto exposure); prev = reset ? A : [7]
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer F16x4 { f16vec4 v[]; };
+layout(push_constant, scalar) uniform P {
+    uint64_t color;     // f16 rgba, render, row pitch `pitch` texels (mode 0)
+    uint64_t part;      // f32 per workgroup of mode 0
+    uint64_t expo;
+    int pitch, rw, rh, w2, h2, nparts;
+    int mode, src, reset, pad;
+    float invpre, mid, invn, pad2;
+} p;
+
+shared float s_sum[8];
+
+float wg_sum(float v) {
+    float s = subgroupAdd(v);
+    if (subgroupElect()) s_sum[gl_SubgroupID] = s;
+    barrier();
+    float t = 0.0;
+    if (gl_LocalInvocationIndex == 0u)
+        for (uint i = 0u; i < gl_NumSubgroups; ++i) t += s_sum[i];
+    return t;
+}
+
+void main() {
+    if (p.mode == 0) {
+        int x = int(gl_GlobalInvocationID.x), y = int(gl_GlobalInvocationID.y);
+        float v = 0.0;
+        if (x < p.w2 && y < p.h2) {
+            float fx = float(x) / float(p.w2 - 1), fy = float(y) / float(p.h2 - 1);
+            int tx = min(int(fx * float(p.rw - 1) + 0.5), p.rw - 1);
+            int ty = min(int(fy * float(p.rh - 1) + 0.5), p.rh - 1);
+            vec3 c = vec3(F16x4(p.color).v[ty * p.pitch + tx].xyz);
+            precise float Y = fma(c.z, 0.25, fma(c.x, 0.25, c.y * 0.5)) * p.invpre;
+            float l = 0.0;
+            if (Y > 0.0 && !isinf(Y) && !isnan(Y)) l = log2(Y + 1e-6) * 0.6931472;
+            precise float lv = l * p.invn;
+            v = lv;
+        }
+        float s = wg_sum(v);
+        if (gl_LocalInvocationIndex == 0u) F32(p.part).v[gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x] = s;
+    } else if (p.mode == 1) {
+        float v = 0.0;
+        for (int i = int(gl_LocalInvocationIndex); i < p.nparts; i += 256) v += F32(p.part).v[i];
+        float s = wg_sum(v);
+        if (gl_LocalInvocationIndex == 0u) F32(p.expo).v[6] = p.mid * exp2(s * -1.4426950);
+    } else {
+        if (gl_LocalInvocationIndex != 0u || gl_WorkGroupID.x != 0u) return;
+        F32 E = F32(p.expo);
+        float a = p.src == 1 ? E.v[5] : (p.src == 2 ? E.v[6] : 0.0);
+        float prev = p.reset != 0 ? a : E.v[7];
+        E.v[0] = a, E.v[1] = prev, E.v[2] = a, E.v[3] = a, E.v[4] = prev, E.v[7] = a;
+    }
+}

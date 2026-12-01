@@ -1,0 +1,267 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// RRLite output (rrlite_downsample_kernel_static_hdr, PTX): 3:2 resample of OutputHistRes (log / 2.45 in 11:11:10) to
+// the output, separable 5-tap f16 filter (fma chain from 0, result clamped to the taps' min / max), horizontal then
+// vertical, odd / even output index picks the mirrored weights; log -> linear, / exposure. Alpha = the render
+// colour's alpha under the output pixel. f16 store toward zero (formatted surface store of the RTX).
+// One thread per output pixel, 16 x 16 groups, grid (ceil(ow / 16), ceil(oh / 16)).
+// The group decodes its 28 x 28 OutputHistRes texels once into LDS and filters each tile row horizontally once per
+// output column (the same filt5 per value as tap by tap); buffers addressed as base + 32-bit offset (saddr loads).
+// Reads RrlFrame: internal, outsz, render, jitter, ohr, expo_cur, color, opitch. Writes out_ (VIEWS: the game's
+// rgba16f output texture at obase through the storage image of the *_v kernels).
+// RRL_LDR (rrlite_downsample_kernel_static_ldr): OutputHistRes texels / 2047, / 1023, the filtered value is the output
+// (no log -> linear, no exposure).
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#include "rrl_common.glsl"
+#include "rrl_frame.glsl"
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+const float LOG2_10 = 3.3219280242919922, INV036 = 2.7777776718139648, INV100 = 0.0099999997764825821;
+#ifndef EX2_POS
+#define EX2_POS 1
+#endif
+const uint W_ODD0 = 0xBD1CD094u, W_ODD1 = 0x3EBE87A5u, W_ODD2 = 0x3F1EC65Fu, W_ODD3 = 0x3DB2C4CBu, W_ODD4 = 0xBD295C21u;
+
+float rcp_rn(float d) {
+    precise float r = 1.0 / d;
+    precise float e = fma(-d, r, 1.0);
+    precise float q = fma(r, e, r);
+    return q;
+}
+float div_rn(float a, float b) {
+    precise float q = a * rcp_rn(b);
+    precise float r = fma(-q, b, a);
+    precise float s = fma(r, rcp_rn(b), q);
+    return s;
+}
+float16_t wgt(int k, int parity) {      // tap k = 0..4 (centre - 2 .. centre + 2), k a constant after unrolling: a select
+    // of two immediates (indexing the array by the parity put it in memory: 4 global loads per filter)
+    const uint a = k == 0 ? W_ODD0 : k == 1 ? W_ODD1 : k == 2 ? W_ODD2 : k == 3 ? W_ODD3 : W_ODD4;
+    const uint b = k == 0 ? W_ODD4 : k == 1 ? W_ODD3 : k == 2 ? W_ODD2 : k == 3 ? W_ODD1 : W_ODD0;
+    return float16_t(uintBitsToFloat(parity == 1 ? a : b));
+}
+#ifdef RRL_LDR
+#define CRG_BITS 0x3A001002u   // 1 / 2047
+#define CB_BITS 0x3A802008u    // 1 / 1023
+#else
+#define CRG_BITS 0x3A9CE069u   // 2.45 / 2047
+#define CB_BITS 0x3B1CF40Au    // 2.45 / 1023
+#endif
+f16vec3 ohr_at(RrlFrame F, int x, int y) {
+    ivec2 I = F.internal;
+    x = clamp(x, 0, I.x - 1), y = clamp(y, 0, I.y - 1);
+    uint u = RU32(F.ohr).v[y * I.x + x];
+    const float CRG = uintBitsToFloat(CRG_BITS), CB = uintBitsToFloat(CB_BITS);
+    precise float r = float(u & 2047u) * CRG, g = float((u >> 11) & 2047u) * CRG, b = float(u >> 22) * CB;
+    return f16vec3(r, g, b);
+}
+f16vec3 filt5(f16vec3 v[5], int parity) {
+    f16vec3 acc = f16vec3(0.0), mn = f16vec3(65504.0), mx = f16vec3(-65504.0);
+    [[unroll]] for (int k = 0; k < 5; ++k) {
+        float16_t w = wgt(k, parity);
+        precise f16vec3 a = fma(f16vec3(w), v[k], acc);
+        acc = a;
+        mn = min(mn, v[k]);
+        mx = max(mx, v[k]);
+    }
+    return min(max(acc, mn), mx);
+}
+float dec(float v) {
+    float x = v >= 3.0 ? 3.0 : v;
+    x = v <= 1e-4 ? 1e-4 : x;
+    precise float y = (x * INV036) * LOG2_10;
+    // the GPU's exp2 is 1 ulp below the RTX 50 ex2.approx on ~43% of x >= 0 (numprobe tables); +EX2_POS ulp makes the
+    // toward-zero f16 store bit exact on the dumps (without it ~0.25% of the values are 1 ulp low)
+    float x2 = uintBitsToFloat(floatBitsToUint(exp2(y)) + uint(EX2_POS));
+    precise float e = (x2 - 1.0) * INV100;
+    return e;
+}
+#ifdef FAST
+// FAST (OSR_RRL_FAST=1, bits free): one clamp, the two constants folded, no +1 ulp, the / 100 and / exposure in one fma
+// (s = 0.01 / exposure)
+float dec_s(float v, float s) { return fma(exp2(clamp(v, 1e-4, 3.0) * (INV036 * LOG2_10)), s, -s); }
+// f32 -> f16 toward zero as a value the f16 store keeps: the bits below the f16 mantissa cleared, finite overflow to
+// 65504 (exact in the f16 normal range; f16 denormals then round to nearest in the store)
+float rz16(float x) { return min(uintBitsToFloat(floatBitsToUint(x) & 0xFFFFE000u), 65504.0); }
+#endif
+
+// group tile: output pixels [16 gx, 16 gx + 16) x [16 gy, 16 gy + 16) have centres cx = floor(1.5 ox + 0.75) in
+// [24 gx, 24 gx + 24), taps cx - 2 .. cx + 2: 28 x 28 OutputHistRes texels from (24 gx - 2, 24 gy - 2), decoded once
+// f32 -> unsigned small float with `mb` mantissa bits, as runtime/shaders/osr_pack.comp (round to nearest even,
+// negatives and NaN to 0, clamp to max)
+uint small_float(float f, uint mb) {
+    if (!(f > 0.0)) return 0u;
+    uint b = floatBitsToUint(f);
+    int e = int((b >> 23) & 255u) - 127;
+    uint maxv = (30u << mb) | ((1u << mb) - 1u);
+    if (e > 15) return isinf(f) ? (31u << mb) : maxv;
+    uint m = b & 0x7FFFFFu;
+    uint sh = 23u - mb;
+    if (e < -14) {   // denormal
+        uint full = m | 0x800000u;
+        uint s = sh + uint(-14 - e);
+        if (s > 24u) return 0u;
+        uint q = full >> s, rem = full & ((1u << s) - 1u), half_ = 1u << (s - 1u);
+        if (rem > half_ || (rem == half_ && (q & 1u) != 0u)) ++q;
+        return q;
+    }
+    uint q = (uint(e + 15) << mb) | (m >> sh);
+    uint rem = m & ((1u << sh) - 1u), half_ = 1u << (sh - 1u);
+    if (rem > half_ || (rem == half_ && (q & 1u) != 0u)) ++q;
+    return min(q, maxv);
+}
+
+#ifndef RRL_DOWN_UNROLL
+#define RRL_DOWN_UNROLL 1
+#endif
+#ifdef RRL_DOWN_UNROLL
+// alpha: render colour under the output pixel (PTX: fma(render / output, o + 0.5, jitter), floor, clamp); the coordinate is
+// clamped, so any (ox, oy) is safe to ask
+#ifndef RRL_DOWN_HOIST
+#define RRL_DOWN_HOIST 1
+#endif
+#if RRL_DOWN_HOIST
+// render / output size, written by the host after the frame block (offset 352; IEEE division, as div_rn gives)
+layout(buffer_reference, scalar, buffer_reference_align = 8) buffer RrlDownX { vec2 ascale; };
+#endif
+float alpha_at(RrlFrame F, int ox, int oy) {
+    const ivec2 R = F.render;
+#if RRL_DOWN_HOIST
+    const vec2 asc = RrlDownX(rrl_push.frame + 352ul).ascale;
+    precise float ax = fma(asc.x, float(ox) + 0.5, F.jitter.x);
+    precise float ay = fma(asc.y, float(oy) + 0.5, F.jitter.y);
+#else
+    precise float ax = fma(div_rn(float(R.x), float(F.outsz.x)), float(ox) + 0.5, F.jitter.x);
+    precise float ay = fma(div_rn(float(R.y), float(F.outsz.y)), float(oy) + 0.5, F.jitter.y);
+#endif
+    ivec2 ap = clamp(ivec2(int(floor(ax)), int(floor(ay))), ivec2(0), R - 1);
+#ifdef VIN
+    return float(float16_t(texelFetch(rrl_views[0], ap + F.corg, 0).w));
+#else
+    return float(RF16x4(F.color + uint64_t(uint(ap.y * R.x + ap.x) << 3u)).v[0].w);
+#endif
+}
+#endif
+
+#define TS 28
+shared f16vec4 s_in[TS * TS];       // decoded texels (clamped as ohr_at)
+shared f16vec4 s_h[TS * 16];        // horizontal filter: tile row r, output column lx
+
+void main() {
+    RrlFrame F = RRL_F;
+    const ivec2 I = F.internal;
+    const int lx = int(gl_LocalInvocationID.x), ly = int(gl_LocalInvocationID.y), li = int(gl_LocalInvocationIndex);
+    const int X0 = 24 * int(gl_WorkGroupID.x) - 2, Y0 = 24 * int(gl_WorkGroupID.y) - 2;
+#ifdef RRL_DOWN_UNROLL
+    // the alpha load goes out first: its latency hides behind the two filter passes
+    const float alpha = alpha_at(F, int(gl_GlobalInvocationID.x), int(gl_GlobalInvocationID.y));
+    // thread (lx, ly) takes the texels (lx, ly), (lx + 16, ly), (lx, ly + 16), (lx + 16, ly + 16) of the tile: no divide by
+    // 28, and the four loads are issued before the first decode
+    [[unroll]] for (int n = 0; n < 4; ++n) {
+        const int tx = lx + 16 * (n & 1), ty = ly + 16 * (n >> 1);
+        if (tx < TS && ty < TS) {
+            const int x = clamp(X0 + tx, 0, I.x - 1), y = clamp(Y0 + ty, 0, I.y - 1);
+            uint u = RU32(F.ohr + uint64_t(uint(y & 0xFFFF) * uint(I.x & 0xFFFF) + uint(x) << 2u)).v[0];   // 24-bit multiply
+            const float CRG = uintBitsToFloat(CRG_BITS), CB = uintBitsToFloat(CB_BITS);
+            precise float r = float(u & 2047u) * CRG, g = float((u >> 11) & 2047u) * CRG, b = float(u >> 22) * CB;
+            s_in[ty * TS + tx] = f16vec4(r, g, b, 0.0);
+        }
+    }
+#else
+    for (int i = li; i < TS * TS; i += 256) {
+        const int x = clamp(X0 + i % TS, 0, I.x - 1), y = clamp(Y0 + i / TS, 0, I.y - 1);
+        uint u = RU32(F.ohr + uint64_t(uint(y & 0xFFFF) * uint(I.x & 0xFFFF) + uint(x) << 2u)).v[0];   // 24-bit multiply
+        const float CRG = uintBitsToFloat(CRG_BITS), CB = uintBitsToFloat(CB_BITS);
+        precise float r = float(u & 2047u) * CRG, g = float((u >> 11) & 2047u) * CRG, b = float(u >> 22) * CB;
+        s_in[i] = f16vec4(r, g, b, 0.0);
+    }
+#endif
+    barrier();
+    {   // horizontal: output column lx (parity lx & 1, as ox), tile rows r
+        const int cxl = int(floor((float(16 * int(gl_WorkGroupID.x) + lx) + 0.5) * 1.5)) - X0;   // centre in the tile
+#ifdef RRL_DOWN_UNROLL
+        [[unroll]] for (int n = 0; n < 2; ++n) {
+            const int r = ly + 16 * n;
+            if (r < TS) {
+                f16vec3 v[5];
+                [[unroll]] for (int k = 0; k < 5; ++k) v[k] = s_in[r * TS + cxl + k - 2].xyz;
+                s_h[r * 16 + lx] = f16vec4(filt5(v, lx & 1), 0.0);
+            }
+        }
+#else
+        for (int r = ly; r < TS; r += 16) {
+            f16vec3 v[5];
+            [[unroll]] for (int k = 0; k < 5; ++k) v[k] = s_in[r * TS + cxl + k - 2].xyz;
+            s_h[r * 16 + lx] = f16vec4(filt5(v, lx & 1), 0.0);
+        }
+#endif
+    }
+    barrier();
+    const int ox = int(gl_GlobalInvocationID.x), oy = int(gl_GlobalInvocationID.y);
+    if (ox >= F.outsz.x || oy >= F.outsz.y) return;
+    const int cy = int(floor((float(oy) + 0.5) * 1.5)) - Y0;
+    f16vec3 rows[5];
+    [[unroll]] for (int j = 0; j < 5; ++j) rows[j] = s_h[(cy + j - 2) * 16 + lx].xyz;
+    f16vec3 c = filt5(rows, oy & 1);
+#if defined(FAST) && defined(VOUT) && !defined(RRL_LDR)
+    float e = RF32(F.expo_cur).v[0];
+    e = e == 0.0 ? 1.0 : e;
+    const float s = 0.01 / e;
+    const vec3 lin = vec3(dec_s(float(c.x), s), dec_s(float(c.y), s), dec_s(float(c.z), s));
+#elif defined(RRL_LDR)
+    const vec3 lin = vec3(c);
+#else
+    float e = RF32(F.expo_cur).v[0];
+    e = e == 0.0 ? 1.0 : e;
+    const float re = rcp_rn(e);
+    precise vec3 lin = vec3(dec(float(c.x)), dec(float(c.y)), dec(float(c.z))) * re;
+#endif
+#ifdef RRL_DOWN_UNROLL
+    // (alpha loaded at the top)
+#else
+    // alpha: render colour under the output pixel (PTX: fma(render / output, o + 0.5, jitter), floor, clamp)
+    const ivec2 R = F.render;
+    precise float ax = fma(div_rn(float(R.x), float(F.outsz.x)), float(ox) + 0.5, F.jitter.x);
+    precise float ay = fma(div_rn(float(R.y), float(F.outsz.y)), float(oy) + 0.5, F.jitter.y);
+    ivec2 ap = clamp(ivec2(int(floor(ax)), int(floor(ay))), ivec2(0), R - 1);
+#ifdef VIN
+    float alpha = float(float16_t(texelFetch(rrl_views[0], ap + F.corg, 0).w));
+#else
+    float alpha = float(RF16x4(F.color + uint64_t(uint(ap.y * R.x + ap.x) << 3u)).v[0].w);
+#endif
+#endif
+#if defined(FAST) && defined(VOUT)
+    imageStore(rrl_outs[0], F.obase + ivec2(ox, oy), vec4(rz16(lin.x), rz16(lin.y), rz16(lin.z), alpha));
+    return;
+#endif
+    const f16vec4 o16 = f16vec4(h_rz(lin.x), h_rz(lin.y), h_rz(lin.z), h_rz(alpha));
+#ifdef VOUT   // the f16 value stored as is (rgba16f UAV: exact, OsrContext::check_views)
+    imageStore(rrl_outs[0], F.obase + ivec2(ox, oy), vec4(o16));
+    return;
+#endif
+    const int ofmt = F.ofmt;
+    if (ofmt == 0) {
+        RF16x4(F.out_ + uint64_t(uint(oy * F.opitch + ox) << 3u)).v[0] = o16;
+        return;
+    }
+    // the game's output format stored here, as osr_pack does from the f16 output (no pack pass)
+    const vec4 oc = vec4(o16);
+    const uint64_t row = F.out_ + uint64_t(uint(oy) * F.opitch_b);
+    uint w;
+    if (ofmt == 1 || ofmt == 2) {
+        uvec4 k = uvec4(roundEven(clamp(oc, 0.0, 1.0) * 255.0));
+        if (ofmt == 2) k = k.zyxw;
+        w = k.x | (k.y << 8) | (k.z << 16) | (k.w << 24);
+    } else if (ofmt == 3) {
+        uvec3 k = uvec3(roundEven(clamp(oc.rgb, 0.0, 1.0) * 1023.0));
+        w = k.x | (k.y << 10) | (k.z << 20) | (uint(roundEven(clamp(oc.a, 0.0, 1.0) * 3.0)) << 30);
+    } else if (ofmt == 10) {
+        w = small_float(oc.r, 6u) | (small_float(oc.g, 6u) << 11) | (small_float(oc.b, 5u) << 22);
+    } else {   // 11 RGBA32F
+        RU32x4(row + uint64_t(uint(ox) << 4u)).v[0] = floatBitsToUint(oc);
+        return;
+    }
+    RU32(row + uint64_t(uint(ox) << 2u)).v[0] = w;
+}

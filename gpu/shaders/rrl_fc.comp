@@ -1,0 +1,335 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// RRLite per-pixel linears (presets L and M), 16 pixels per subgroup, 2 subgroups per group:
+//   FC = 1 merge 2x2 stride 2 (encoders): A = the 4 input pixels' arena planes, K = 4 KIN in chunk order (ky, kx,
+//          plane), stored channel order inside a chunk (weights permuted to match, gpu/tools/rrl_blob.py);
+//          f16 accumulator from the bias, one rounding per k32, clamp +-f16(2 pi), E4M3 out (block_x.merge).
+//   FC = 2 M enc0_folded: the same on the f16 features (one k32 chunk per tap: 20 features + 12 zeros).
+//   FC = 3 up (decoders): A = one pixel, K = KIN (Cp); N = 4 NOUT, n = (2 ky + kx) NOUT + c -> pixel (2x + kx,
+//          2y + ky); E4M3 out, no clamp.
+// Out: E4M3 arena tensor of NOUT channels.
+// The f16 results go through LDS (channel permutation of the arena) one output plane (FC 1 / 2) or one sub-pixel
+// (FC 3) at a time, so the group's LDS stays small (u128 28 -> 10 KB, merges 14 -> 10 KB).
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
+#ifdef FP8
+#extension GL_EXT_float_e4m3 : require
+#endif
+#if defined(FP8) && !defined(RRL_FP8)
+#define RRL_FP8 1   // native E4M3 conversions of rrl_common.glsl (h_to_e4m3 of the stores): same bytes
+#endif
+#include "rrl_common.glsl"
+
+layout(local_size_x = 64) in;
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer RU64 { uvec2 v[]; };
+#define MA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define MC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define MH coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define RM gl_CooperativeMatrixLayoutRowMajor
+#define CM gl_CooperativeMatrixLayoutColumnMajor
+#ifdef RRL_H8   // RDNA3: the FAST up with the E4M3 values held as f16 (rrl_block.comp RRL_H8)
+#if FC != 3 || !defined(FAST) || defined(FP8)
+#error "RRL_H8: the FAST up only"
+#endif
+#extension GL_KHR_shader_subgroup_shuffle : require
+#define FRAG_NSUB 2
+#include "osr_frag.glsl"
+#include "rrl_h8.glsl"
+#endif
+// FP8 (RDNA4): A (the E4M3 inputs) and B (the E4M3 copy of the blob, "wb8") as E4M3 elements, E4M3 x E4M3 WMMA with
+// the same f32 accumulation and one f16 rounding per k32 (rrl_block.comp FP8)
+#ifdef FP8
+#define AT floate4m3_t
+#define MAA coopmat<floate4m3_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MBB coopmat<floate4m3_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer RE8 { floate4m3_t v[]; };
+#define WB RE8(p.wb8).v
+AT a_code(uint b) { return (b & 0x7Fu) == 0x7Fu ? floate4m3_t(0.0) : uintBitsToFloate4m3EXT(uint8_t(b)); }   // NaN code -> 0 as e4m3_to_h
+AT a_q8(float16_t x) { return floate4m3_t(x == x ? clamp(x, float16_t(-448.0), float16_t(448.0)) : float16_t(0.0)); }
+#else
+#define AT float16_t
+#define MAA MA
+#define MBB MB
+#define WB W.v
+#define a_code e4m3_to_h
+#define a_q8 q8h
+#endif
+
+#if FC == 3
+#define K KIN
+#define N (4 * NOUT)
+#elif FC == 2
+#define K 128
+#define N NOUT
+#else
+#define K (4 * KIN)
+#define N NOUT
+#endif
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t in_, out_, wb;
+    int iw, ih;         // input tensor size
+    int ow, oh;         // output tensor size
+    int o_w, o_b;       // byte offsets of the matrix and the bias in wb
+    int fstride;        // FC 2: halves per feature pixel
+    uint64_t wb8;       // FP8: E4M3 code of every blob half
+} p;
+
+#ifndef FX_PS
+#define FX_PS 1         // FAST FC 3: sets of 16 pixels per subgroup (each weight fragment used FX_PS times)
+#endif
+#ifdef RRL_H8
+shared uint sa[16 * FX_PS * K];   // the inputs as f16 pairs
+#elif defined(FP8) && FC != 2
+#define SAU 1
+#if FC == 3 && defined(FAST)
+shared uint sa[2 * 16 * FX_PS * K / 4];
+#else
+shared uint sa[2 * 16 * K / 4];
+#endif     // FP8: the E4M3 codes as stored, 4 per u32 (the A tiles load them as E4M3)
+#else
+shared AT sa[2 * 16 * K];
+#endif
+#if FC == 3
+#define NC NOUT         // channels per LDS pass: one sub-pixel
+#else
+#define NC 32           // one output plane
+#endif
+#ifndef RRL_H8
+shared float16_t so[2 * 16 * NC];
+#endif
+#define SB() { subgroupMemoryBarrierShared(); subgroupBarrier(); }
+
+#ifdef RRL_H8
+// RDNA3: the FAST up below with the input codes widened to f16 pairs in LDS (by shifts, exact), the weights from the f16
+// blob (wb8 = wb), the output codes from the rows of the accumulators (ROWS8F, no element order assumed)
+void main() {
+    const uint wi = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    const int x0 = 16 * FX_PS * int(gl_WorkGroupID.x), y = 2 * int(gl_WorkGroupID.y) + int(wi);
+    const int nx = p.iw, ny = p.ih;
+    if (y >= ny) return;
+    const uint A0 = wi * 8u * FX_PS * K;   // words
+    [[unroll]] for (uint e = lane; e < 16u * FX_PS * (K / 16); e += 32u) {
+        int i = int(e / (K / 16)), k16 = 16 * int(e % (K / 16));
+        int x = min(x0 + i, nx - 1);
+        uvec4 q = RU32x4(p.in_ + uint64_t(uint(k16 >> 5) * uint(p.iw * p.ih * 32) + uint(y * p.iw + x) * 32u + uint(k16 & 31))).v[0];
+        uvec4 t = q & 0x7F7F7F7Fu;
+        uvec4 m = ((t + 0x01010101u) & 0x80808080u) >> 7;
+        q &= ~(m * 0xFFu);
+        const uint o = A0 + uint(i * K + k16) / 2u;
+        [[unroll]] for (int c = 0; c < 4; ++c) {
+            const f16vec2 ev = h8e(q[c]), od = h8o(q[c]);
+            sa[o + 2u * uint(c)] = packFloat2x16(f16vec2(ev.x, od.x));
+            sa[o + 2u * uint(c) + 1u] = packFloat2x16(f16vec2(ev.y, od.y));
+        }
+    }
+    SB();
+    MB b[FX_PS][K / 16];
+    [[unroll]] for (int s = 0; s < FX_PS; ++s)
+        [[unroll]] for (int kb = 0; kb < K / 16; ++kb) coopMatLoad(b[s][kb], sa, int(A0) + (16 * s * K + 16 * kb) / 2, K / 2, CM);
+    const int ow_ = p.o_w / 2;
+    const int hh = int(lane >> 4u);
+    for (int sp = 0; sp < 4; ++sp) {
+        [[unroll]] for (int pl = 0; pl < NOUT / 32; ++pl) {
+            MC acc[2][FX_PS];
+            [[unroll]] for (int j = 0; j < 2; ++j) {
+                const int nt = sp * (NOUT / 16) + 2 * pl + j;
+                coopMatLoad(acc[j][0], RF32(p.wb).v, p.o_b / 4 + 16 * nt, 0, CM);   // wb = the f32 biases ("bu32")
+                [[unroll]] for (int s = 1; s < FX_PS; ++s) acc[j][s] = acc[j][0];
+                [[unroll]] for (int kb = 0; kb < K / 16; ++kb) {
+                    MA a;
+                    coopMatLoad(a, RF16(p.wb8).v, ow_ + (16 * nt) * K + 16 * kb, K, RM);
+                    [[unroll]] for (int s = 0; s < FX_PS; ++s) acc[j][s] = coopMatMulAdd(a, b[s][kb], acc[j][s]);
+                }
+            }
+            [[unroll]] for (int s = 0; s < FX_PS; ++s) {
+                const int x = x0 + 16 * s + int(lane & 15u);
+                const int X = 2 * x + (sp & 1), Y = 2 * y + (sp >> 1);
+                ROWS8F(t0, acc[0][s])
+                ROWS8F(t1, acc[1][s])
+                uvec4 w4;
+                [[unroll]] for (int m = 0; m < 4; ++m)
+                    w4[m] = h8code(t0[2 * m]) | (h8code(t0[2 * m + 1]) << 8) | (h8code(t1[2 * m]) << 16) | (h8code(t1[2 * m + 1]) << 24);
+                if (x < nx && X < p.ow && Y < p.oh) RU32x4(p.out_).v[(uint(pl) * uint(p.ow * p.oh * 32) + uint(Y * p.ow + X) * 32u + uint(16 * hh)) >> 4] = w4;
+            }
+        }
+    }
+}
+#elif FC == 3 && defined(FAST) && defined(SAU)
+// FAST (OSR_RRL_FAST=1, bits free; needs the RDNA4 element order that rrl_tlay_probe checks): out^T = W in^T with the
+// weights as A and FX_PS sets of 16 pixels as the B columns (each weight fragment used FX_PS times), f32 accumulation
+// over the whole K (no f16 rounding per k32), clamp +-448 in f32 and one E4M3 rounding (pairs with FX_PAIR, else 4
+// values per conversion). Lane l holds pixel l % 16 of a set, channels 8 (l / 16) + i of
+// each tile, so arena word 4 (l / 16) + m of a plane = elements 2m, 2m + 1 of its two tiles: one 16-byte store per
+// lane and plane from the registers, no output LDS (rrl_block.comp TL output)
+void main() {
+    const uint wi = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    const int x0 = 16 * FX_PS * int(gl_WorkGroupID.x), y = 2 * int(gl_WorkGroupID.y) + int(wi);
+    const int nx = p.iw, ny = p.ih;
+    if (y >= ny) return;
+    const uint A0 = wi * 16u * FX_PS * K;
+    [[unroll]] for (uint e = lane; e < 16u * FX_PS * (K / 16); e += 32u) {
+        int i = int(e / (K / 16)), k16 = 16 * int(e % (K / 16));
+        int x = min(x0 + i, nx - 1);
+        // no NaN pass: the fast blocks (rrl_block.comp xf, store_xf) clamp to +-448 before the conversion and never store a NaN code
+        uvec4 q = RU32x4(p.in_ + uint64_t(uint(k16 >> 5) * uint(p.iw * p.ih * 32) + uint(y * p.iw + x) * 32u + uint(k16 & 31))).v[0];
+        const uint o = (A0 + uint(i * K + k16)) >> 2;
+        sa[o] = q.x; sa[o + 1u] = q.y; sa[o + 2u] = q.z; sa[o + 3u] = q.w;
+    }
+    SB();
+    MBB b[FX_PS][K / 16];
+    [[unroll]] for (int s = 0; s < FX_PS; ++s)
+        [[unroll]] for (int kb = 0; kb < K / 16; ++kb) coopMatLoad(b[s][kb], sa, (int(A0) + 16 * s * K + 16 * kb) >> 2, K / 4, CM);
+    const int ow_ = p.o_w / 2;
+    const int hh = int(lane >> 4u);
+    for (int sp = 0; sp < 4; ++sp) {
+        [[unroll]] for (int pl = 0; pl < NOUT / 32; ++pl) {
+            MC acc[2][FX_PS];
+            [[unroll]] for (int j = 0; j < 2; ++j) {
+                const int nt = sp * (NOUT / 16) + 2 * pl + j;
+                coopMatLoad(acc[j][0], RF32(p.wb).v, p.o_b / 4 + 16 * nt, 0, CM);   // wb = the f32 biases ("bu32")
+                [[unroll]] for (int s = 1; s < FX_PS; ++s) acc[j][s] = acc[j][0];
+                [[unroll]] for (int kb = 0; kb < K / 16; ++kb) {
+                    MAA a;
+                    coopMatLoad(a, WB, ow_ + (16 * nt) * K + 16 * kb, K, RM);
+                    [[unroll]] for (int s = 0; s < FX_PS; ++s) acc[j][s] = coopMatMulAdd(a, b[s][kb], acc[j][s]);
+                }
+            }
+            [[unroll]] for (int s = 0; s < FX_PS; ++s) {
+                const int x = x0 + 16 * s + int(lane & 15u);
+                const int X = 2 * x + (sp & 1), Y = 2 * y + (sp >> 1);
+                uvec4 w4;
+#ifdef FX_PAIR
+                [[unroll]] for (int m = 0; m < 4; ++m)
+                    w4[m] = uint(pack16(floate4m3BitsToUintEXT(fe4m3vec2(clamp(vec2(acc[0][s][2 * m], acc[0][s][2 * m + 1]), -448.0, 448.0))))) |
+                            (uint(pack16(floate4m3BitsToUintEXT(fe4m3vec2(clamp(vec2(acc[1][s][2 * m], acc[1][s][2 * m + 1]), -448.0, 448.0))))) << 16);
+#else
+                [[unroll]] for (int m = 0; m < 4; ++m)
+                    w4[m] = pack32(floate4m3BitsToUintEXT(fe4m3vec4(clamp(vec4(acc[0][s][2 * m], acc[0][s][2 * m + 1], acc[1][s][2 * m], acc[1][s][2 * m + 1]), -448.0, 448.0))));
+#endif
+                if (x < nx && X < p.ow && Y < p.oh) RU32x4(p.out_).v[(uint(pl) * uint(p.ow * p.oh * 32) + uint(Y * p.ow + X) * 32u + uint(16 * hh)) >> 4] = w4;
+            }
+        }
+    }
+}
+#else
+void main() {
+    const uint wi = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    const int x0 = 16 * int(gl_WorkGroupID.x), y = 2 * int(gl_WorkGroupID.y) + int(wi);
+#if FC == 3
+    const int nx = p.iw, ny = p.ih;
+#else
+    const int nx = p.ow, ny = p.oh;
+#endif
+    if (y >= ny) return;
+    const uint A0 = wi * 16u * K, O0 = wi * 16u * N;
+    // stage A: row i = pixel x0 + i (rows past the end repeat the last pixel; not stored)
+#if FC == 2
+    // one (pixel, tap) pair per lane and pass: its 20 features in 5 8-byte loads (fstride = 20 halves, 40 bytes)
+    [[unroll]] for (uint pass = 0u; pass < 2u; ++pass) {
+        const uint pr = lane + 32u * pass;
+        const int i = int(pr >> 2), tap = int(pr & 3u);
+        const int x = min(x0 + i, nx - 1);
+        const int px = 2 * x + (tap & 1), py = 2 * y + (tap >> 1);
+        const uint64_t base = p.in_ + uint64_t(uint((py * p.iw + px) * p.fstride) << 1u);
+        uvec2 q[5];
+        [[unroll]] for (int t = 0; t < 5; ++t) q[t] = RU64(base).v[t];
+        const uint s0 = A0 + uint(i * K + 32 * tap);
+        [[unroll]] for (int t = 0; t < 5; ++t) {
+            f16vec2 lo = unpackFloat2x16(q[t].x), hi = unpackFloat2x16(q[t].y);
+            sa[s0 + 4 * t] = a_q8(lo.x); sa[s0 + 4 * t + 1] = a_q8(lo.y);
+            sa[s0 + 4 * t + 2] = a_q8(hi.x); sa[s0 + 4 * t + 3] = a_q8(hi.y);
+        }
+        [[unroll]] for (int f = 20; f < 32; ++f) sa[s0 + f] = AT(0.0);
+    }
+#elif SAU
+    // 16 stored positions (one 16-byte load) per lane and pass; the NaN codes 0x7f / 0xff -> 0 on the whole word
+    [[unroll]] for (uint e = lane; e < 16u * (K / 16); e += 32u) {
+        int i = int(e / (K / 16)), k16 = 16 * int(e % (K / 16));
+        int x = min(x0 + i, nx - 1);
+        int chunk = k16 >> 5, pos = k16 & 31;
+#if FC == 1
+        int tap = chunk / (KIN / 32), plane = chunk % (KIN / 32);
+        int px = 2 * x + (tap & 1), py = 2 * y + (tap >> 1);
+#else
+        int plane = chunk, px = x, py = y;
+#endif
+        uvec4 q = RU32x4(p.in_ + uint64_t(uint(plane) * uint(p.iw * p.ih * 32) + uint(py * p.iw + px) * 32u + uint(pos))).v[0];
+        uvec4 t = q & 0x7F7F7F7Fu;
+        uvec4 m = ((t + 0x01010101u) & 0x80808080u) >> 7;
+        q &= ~(m * 0xFFu);
+        const uint o = (A0 + uint(i * K + k16)) >> 2;
+        sa[o] = q.x; sa[o + 1u] = q.y; sa[o + 2u] = q.z; sa[o + 3u] = q.w;
+    }
+#else
+    RU32 I = RU32(p.in_);
+    for (uint e = lane; e < 16u * (K / 4); e += 32u) {     // one u32 = 4 stored positions
+        int i = int(e / (K / 4)), k4 = 4 * int(e % (K / 4));
+        int x = min(x0 + i, nx - 1);
+        int chunk = k4 >> 5, pos = k4 & 31;
+#if FC == 1
+        int tap = chunk / (KIN / 32), plane = chunk % (KIN / 32);
+        int px = 2 * x + (tap & 1), py = 2 * y + (tap >> 1);
+#else
+        int plane = chunk, px = x, py = y;
+#endif
+        uint word = I.v[(uint(plane) * uint(p.iw * p.ih * 32) + uint(py * p.iw + px) * 32u + uint(pos)) >> 2];
+        [[unroll]] for (int b = 0; b < 4; ++b) sa[A0 + uint(i * K + k4 + b)] = a_code((word >> (8 * b)) & 255u);
+    }
+#endif
+    SB();
+    RF16 W = RF16(p.wb);
+    RU32 O = RU32(p.out_);
+    const int ow_ = p.o_w / 2, ob_ = p.o_b / 2;
+    const uint O1 = wi * 16u * NC;
+    for (int ch = 0; ch < N / NC; ++ch) {     // FC 3: sub-pixel sp = ch; FC 1 / 2: output plane ch
+        [[unroll]] for (int nl = 0; nl < NC / 16; ++nl) {
+            const int nt = ch * (NC / 16) + nl;
+            MH acc;
+            coopMatLoad(acc, W.v, ob_ + 16 * nt, 0, RM);
+            [[unroll]] for (int kc = 0; kc < K / 32; ++kc) {
+                MC r = MC(acc);
+                [[unroll]] for (int kk = 0; kk < 2; ++kk) {
+                    MAA a; MBB b;
+#if SAU
+                    coopMatLoad(a, sa, (int(A0) + 32 * kc + 16 * kk) >> 2, K / 4, RM);
+#else
+                    coopMatLoad(a, sa, int(A0) + 32 * kc + 16 * kk, K, RM);
+#endif
+                    coopMatLoad(b, WB, ow_ + (16 * nt) * K + 32 * kc + 16 * kk, K, CM);
+                    r = coopMatMulAdd(a, b, r);
+                }
+                acc = MH(r);
+            }
+#if FC != 3
+            const float16_t CL = float16_t(6.28125);
+            for (int i = 0; i < acc.length(); ++i) acc[i] = clamp(acc[i], -CL, CL);
+#endif
+            coopMatStore(acc, so, int(O1) + 16 * nl, NC, RM);
+        }
+        SB();
+        // 16 pixels x NC channels; one u32 = 4 stored positions
+        for (uint e = lane; e < 16u * (NC / 4); e += 32u) {
+            int i = int(e / (NC / 4)), g = int(e % (NC / 4));
+            int x = x0 + i;
+#if FC == 3
+            int plane = g >> 3, p4 = (g & 7) * 4;
+            int X = 2 * x + (ch & 1), Y = 2 * y + (ch >> 1);
+            if (x >= nx || X >= p.ow || Y >= p.oh) continue;
+#else
+            int plane = ch, p4 = g * 4;
+            int X = x, Y = y;
+            if (x >= nx) continue;
+#endif
+            uint word = 0u;
+            [[unroll]] for (int b = 0; b < 4; ++b) word |= h_to_e4m3(so[O1 + uint(i * NC + 32 * (g >> 3) + rrl_logical(p4 + b))]) << (8 * b);
+            O.v[(uint(plane) * uint(p.ow * p.oh * 32) + uint(Y * p.ow + X) * 32u + uint(p4)) >> 2] = word;
+        }
+        SB();
+    }
+}
+#endif

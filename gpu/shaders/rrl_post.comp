@@ -1,0 +1,619 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// RRLite post (rrlite_post_3_2_mvlo_hdr, TAPS 4 = preset L; _folded, TAPS 3 = preset M), written from the PTX:
+// anisotropic Gaussian splat of the log-encoded render colour (and the MV factors / gates of the head) onto the
+// internal grid, two history candidates (5-tap Catmull-Rom on the last InternalHistory) chosen by the splatted MV
+// factors, blend with the gates, outputs InternalHistory (log, rgba16f), OutputHistRes (log / 2.45 in 11:11:10) and
+// DownsampledHistory (log of the 2x2 mean / 2.45, 10:10:10:2).
+// Geometry as the PTX: 16 x 16 threads, thread (x, t) does internal pixels (x, 2t) and (x, 2t + 1); both rows use the
+// tap window of the even row (packed f16x2 arithmetic in the PTX: low half = even row, high half = odd row).
+// Grid (ceil(Wi / 16), ceil(Hi / 32)). Reads RrlFrame: render, internal, jitter, reset, gate, color, expo_cur,
+// expo_prev, aniso, ajab, mvec, mvd_cur, mve, mvn, ih_prev. Writes ih_cur, ohr, dsh.
+// Numerics: no longer bit for bit with the RTX 50 (lm-fast round): f16 splat with f16 exp2 weights, native log2 / exp2
+// / rcp, the history Catmull-Rom straight on 12 texels (RRL_CR_DIRECT, filter-off variants); the f32 setup keeps
+// the PTX order where it was written that way. The InternalHistory store stays toward zero (drifts from the RTX without).
+// RRL_LDR (rrlite_post_*_ldr*): no exposure and no enc / dec: the splat takes the clamped colour, the history is the
+// Catmull-Rom value as stored, InternalHistory = out1, OutputHistRes = out2 (no / 2.45), DownsampledHistory = the mean.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_EXT_control_flow_attributes : require
+#include "rrl_common.glsl"
+#include "rrl_frame.glsl"
+#include "rrl_filter.glsl"
+
+#ifndef TAPS
+#define TAPS 4
+#endif
+#if TAPS == 4
+#define K1 2
+#else
+#define K1 1
+#endif
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+// render tile of the group: 16 x 28 pixels from (r1 - 2, r2 - 2), clamped to the render image
+#define TW 16
+#define TH 28
+shared f16vec4 s_col_mx[TW * TH];      // log colour rgb (x exposure), mvec.x
+shared f16vec4 s_my_aj[TW * TH];       // mvec.y, mvec.z, ajab.x, ajab.y
+shared f16vec4 s_az_an[TW * TH];       // ajab.z, aniso a', b', c'
+
+const float AN_XY = -0.7213249802589417, AN_Z = -1.4426499605178833;   // 0xBF38A8C1, 0xBFB8A8C1
+const float LOG2_10 = 3.3219280242919922, INV036 = 2.7777776718139648, INV100 = 0.0099999997764825821;
+const float K030103 = 0.3010300099849701, K036 = 0.36000001430511475, INV245 = 0.40816324949264526;   // 0x3E9A209B 0x3EB851EC 0x3ED0FAC6
+
+
+// exact-order arithmetic: one rounding per op, never contracted (precise kept inside tiny functions: glslang's
+// precise propagation over the whole kernel is exponential)
+float mu(float a, float b) { precise float r = a * b; return r; }
+float ad(float a, float b) { precise float r = a + b; return r; }
+float sb(float a, float b) { precise float r = a - b; return r; }
+vec2 mu(vec2 a, vec2 b) { precise vec2 r = a * b; return r; }
+vec2 ad(vec2 a, vec2 b) { precise vec2 r = a + b; return r; }
+vec2 sb(vec2 a, vec2 b) { precise vec2 r = a - b; return r; }
+vec3 mu(vec3 a, vec3 b) { precise vec3 r = a * b; return r; }
+vec3 ad(vec3 a, vec3 b) { precise vec3 r = a + b; return r; }
+vec3 sb(vec3 a, vec3 b) { precise vec3 r = a - b; return r; }
+float16_t hm(float16_t a, float16_t b) { precise float16_t r = a * b; return r; }
+float16_t ha(float16_t a, float16_t b) { precise float16_t r = a + b; return r; }
+f16vec2 hm2(f16vec2 a, f16vec2 b) { precise f16vec2 r = a * b; return r; }
+f16vec2 ha2(f16vec2 a, f16vec2 b) { precise f16vec2 r = a + b; return r; }
+
+// exp2 of the GPU vs the RTX 50 ex2.approx (numprobe tables): the AMD result is 1 ulp below on ~43% of x >= 0 and
+// 1 ulp above on ~56% of x < 0. EX2_POS / EX2_NEG move it (ulps) toward the RTX in each range.
+#ifndef EX2_POS
+#define EX2_POS 1     // best on the dumps (L frame 0: post 99.988 -> 99.991% equal; output bit exact with it)
+#endif
+#ifndef EX2_NEG
+#define EX2_NEG 0
+#endif
+float ex2(float x) {
+    float r = exp2(x);
+#if EX2_NEG == 0
+    // x >= 0 gives r >= 1 (r > 0 needs no test); x < 0 or NaN moves nothing
+    return x >= 0.0 && r < uintBitsToFloat(0x7F800000u) ? uintBitsToFloat(uint(int(floatBitsToUint(r)) + EX2_POS)) : r;
+#else
+    int d = x >= 0.0 ? EX2_POS : EX2_NEG;
+    return r > 0.0 && !isinf(r) ? uintBitsToFloat(uint(int(floatBitsToUint(r)) + d)) : r;
+#endif
+}
+
+float rcp_rn(float d) {            // 1 / d to (nearly always) the correctly rounded f32
+    precise float r = 1.0 / d;
+    precise float e = fma(-d, r, 1.0);
+    precise float q = fma(r, e, r);
+    return q;
+}
+float div_rn(float a, float b) {
+    precise float q = a * rcp_rn(b);
+    precise float r = fma(-q, b, a);
+    precise float s = fma(r, rcp_rn(b), q);
+    return s;
+}
+// log encode of the PTX: max(fma(c, 100, 1), 1e-4), lg2, x 0.30103, x 0.36 (the GPU's log2 / exp2 here and in dec, no
+// longer nudged toward the RTX lg2.approx / ex2.approx: lm-fast idea 100)
+float enc(float c) {
+    // native log2, the two constants folded (0.30103 x 0.36)
+    return log2(max(fma(c, 100.0, 1.0), 1e-4)) * (K030103 * K036);
+}
+float dec(float v) {
+#ifdef FAST
+    float x = clamp(v, 1e-4, 3.0);   // one med3 (FAST: a NaN v gives a finite value)
+#else
+    // clamp to [1e-4, 3] keeping NaN out of exp2's way as before (a NaN v stays NaN: no store sees it)
+    float x = v >= 3.0 ? 3.0 : v;
+    x = v <= 1e-4 ? 1e-4 : x;
+#endif
+    return fma(exp2(x * (INV036 * LOG2_10)), INV100, -INV100);
+}
+vec3 dec3(vec3 v) { return vec3(dec(v.x), dec(v.y), dec(v.z)); }
+#ifdef FAST
+// dec(v) x k with the scale in the fma (sc = 0.01 k)
+vec3 dec3s(vec3 v, float sc) {
+    const vec3 x = clamp(v, vec3(1e-4), vec3(3.0));
+    return fma(exp2(x * (INV036 * LOG2_10)), vec3(sc), vec3(-sc));
+}
+#endif
+
+#ifndef RRL_POST_HOIST
+#define RRL_POST_HOIST 1
+#endif
+#if RRL_POST_HOIST
+// divisions the host does (IEEE, as div_rn / rcp_rn give), after the frame block at offset 360: render / internal size and 1 / render size
+layout(buffer_reference, scalar, buffer_reference_align = 8) buffer RrlPostX { vec2 pscale; vec2 pinv; };
+#define RPX RrlPostX(rrl_push.frame + 360ul)
+#endif
+RrlFrame F;
+ivec2 R, I;
+
+// buffer access as a uniform 64-bit base + a zero-extended 32-bit byte offset: the compiler emits the global_load /
+// store saddr form instead of 64-bit address arithmetic per access (indices here are < 2^29)
+f16vec4 ld_h4(uint64_t b, int i) { return RF16x4(b + uint64_t(uint(i) << 3u)).v[0]; }
+f16vec2 ld_h2(uint64_t b, int i) { return RF16x2(b + uint64_t(uint(i) << 2u)).v[0]; }
+uint ld_u(uint64_t b, int i) { return RU32(b + uint64_t(uint(i) << 2u)).v[0]; }
+void st_h4(uint64_t b, int i, f16vec4 v) { RF16x4(b + uint64_t(uint(i) << 3u)).v[0] = v; }
+void st_u(uint64_t b, int i, uint v) { RU32(b + uint64_t(uint(i) << 2u)).v[0] = v; }
+// RrlFrame fields read once at the start (a field read after a store through a buffer reference is reloaded per
+// lane, the block may alias the stores, with 64-bit address arithmetic): the second row reread them all
+// row index y w + x with both factors masked to 16 bits (sizes < 2^16): a 24-bit multiply, not v_mul_lo_u32
+int rowi(int y, int w, int x) { return int(uint(y & 0xFFFF) * uint(w & 0xFFFF)) + x; }
+uint64_t g_ihp, g_mvn, g_color;
+int g_reset;
+#ifdef FAST
+float g_e, g_sc;   // exposure, 0.01 exposure / last exposure
+#endif
+bool g_side;
+vec4 fetch_ih(ivec2 q) { return vec4(ld_h4(g_ihp, rowi(q.y, I.x, q.x))); }
+vec4 fetch_mvn(ivec2 q) { return vec4(vec2(ld_h2(g_mvn, rowi(q.y, R.x, q.x))), 0.0, 0.0); }
+
+#ifdef VIN
+ivec2 g_corg, g_morg;
+f16vec4 col_at(ivec2 q) { return f16vec4(texelFetch(rrl_views[0], q + g_corg, 0)); }
+#else
+f16vec4 col_at(ivec2 q) { return ld_h4(g_color, rowi(q.y, R.x, q.x)); }
+#endif
+vec3 color_at(ivec2 p) {            // raw render colour (point, clamped)
+    p = clamp(p, ivec2(0), R - 1);
+    return vec3(col_at(p).xyz);
+}
+
+// Bilinear read of the InternalHistory when the filter weight on one axis is exactly 0 or 1 (CX: x, else y), as
+// RRL_BILINEAR: rrl_bl_mix then gives the kept texel of that axis exactly (t * 1 + t * 0 = t, t finite, separate
+// roundings), so only the lerp of the other axis is left (two reads), the same expression rrl_bl_mix has per axis. The Catmull-Rom side taps (T0 / T4 in x, T1 / T3 in y) sit on texel centres: with the
+// rounded weights of rrl_filter.glsl that axis has weight 0 or 1 (checked per wave, else the general path).
+vec4 bl_ih_axis(RrlBl b, bool CX) {
+    ivec2 c0 = rrl_clampi(b.i0, I), c1 = rrl_clampi(b.i0 + 1, I);
+    if (CX) {
+        const int cx = b.f.x == 0.0 ? c0.x : c1.x;
+        const vec4 a = fetch_ih(ivec2(cx, c0.y)), c = fetch_ih(ivec2(cx, c1.y));
+#if RRL_BL_MODEL
+        return rrl_bl_f16_2(b.k.y, a, c);   // the other column has weight 0
+#else
+        return a * (1.0 - b.f.y) + c * b.f.y;
+#endif
+    }
+    const int cy = b.f.y == 0.0 ? c0.y : c1.y;
+    const vec4 a = fetch_ih(ivec2(c0.x, cy)), c = fetch_ih(ivec2(c1.x, cy));
+#if RRL_BL_MODEL
+    return rrl_bl_f16_2(b.k.x, a, c);
+#else
+    return a * (1.0 - b.f.x) + c * b.f.x;
+#endif
+}
+bool bl_01(float f) { return f == 0.0 || f == 1.0; }
+
+#ifndef RRL_CR_DIRECT
+#if RRL_BL_MODEL
+#define RRL_CR_DIRECT 0   // the measured RTX filter keeps its bilinear taps
+#else
+#define RRL_CR_DIRECT 1
+#endif
+#endif
+#ifndef RRL_SPLAT_LOOP
+#define RRL_SPLAT_LOOP 1
+#endif
+#ifndef RRL_MUL24
+#define RRL_MUL24 1
+#endif
+#ifndef RRL_CR_FMA
+#define RRL_CR_FMA 1
+#endif
+#if RRL_CR_DIRECT
+// The same 5-tap Catmull-Rom straight on the texels (bits may change here): the five bilinear taps are the 4 x 4
+// separable Catmull-Rom without its corners (centre tap: wm (1 - f) = w0, wm f = w1; side taps on texel centres), so
+// 12 texels with weights wx[i] wy[j], normalised by their sum; no filter setup, rows / columns clamped once
+vec3 ih3(int i) { return vec3(ld_h4(g_ihp, i).xyz); }
+vec3 catmull_fast(float px, float py) {
+    const vec2 p = vec2(px, py);
+    const vec2 fl = floor(p - 0.5);
+    const vec2 t = p - 0.5 - fl;
+    const vec2 t2 = t * t, t3 = t2 * t;
+    const vec2 wl = t2 - 0.5 * (t3 + t);
+    const vec2 w0 = 1.5 * t3 - 2.5 * t2 + 1.0;
+    const vec2 wr = 0.5 * (t3 - t2);
+    const vec2 w1 = 1.0 - wl - w0 - wr;
+    const ivec2 k = ivec2(fl);
+    const int xl = clamp(k.x - 1, 0, I.x - 1), x0 = clamp(k.x, 0, I.x - 1), x1 = clamp(k.x + 1, 0, I.x - 1), xr = clamp(k.x + 2, 0, I.x - 1);
+#if RRL_MUL24
+    // rows and width masked to 14 bits (internal sizes < 16384): the row offsets become 24-bit multiplies, not
+    // v_mul_lo_u32
+    const int ym = I.y - 1, wx = I.x & 16383;
+    const int yl = (clamp(k.y - 1, 0, ym) & 16383) * wx, y0 = (clamp(k.y, 0, ym) & 16383) * wx,
+              y1 = (clamp(k.y + 1, 0, ym) & 16383) * wx, yr = (clamp(k.y + 2, 0, ym) & 16383) * wx;
+#else
+    const int yl = clamp(k.y - 1, 0, I.y - 1) * I.x, y0 = clamp(k.y, 0, I.y - 1) * I.x, y1 = clamp(k.y + 1, 0, I.y - 1) * I.x,
+              yr = clamp(k.y + 2, 0, I.y - 1) * I.x;
+#endif
+    const float sx = wl.x + w0.x + w1.x + wr.x, sy = wl.y + w0.y + w1.y + wr.y;
+    const float inv = 1.0 / (sx * sy - (wl.x + wr.x) * (wl.y + wr.y));
+    // f32 sums (f16 ones lose ~0.5 dB on the M pan: the rounding piles up over the resampled history)
+    const vec2 a = w0 * inv, b = w1 * inv;   // the normalisation folded into the x weights
+#if RRL_CR_FMA
+    // explicit fma chains (LLPC does not contract a * b + c here: f16 texel x weight came out as a mul_mix + add)
+    const float l = wl.x * inv, q = wr.x * inv;
+    vec3 r = fma(ih3(yl + x1), vec3(b.x), ih3(yl + x0) * a.x) * wl.y;
+    r = fma(fma(ih3(yr + x1), vec3(b.x), ih3(yr + x0) * a.x), vec3(wr.y), r);
+    r = fma(fma(ih3(y0 + xr), vec3(q), fma(ih3(y0 + x1), vec3(b.x), fma(ih3(y0 + x0), vec3(a.x), ih3(y0 + xl) * l))), vec3(w0.y), r);
+    r = fma(fma(ih3(y1 + xr), vec3(q), fma(ih3(y1 + x1), vec3(b.x), fma(ih3(y1 + x0), vec3(a.x), ih3(y1 + xl) * l))), vec3(w1.y), r);
+#else
+    vec3 r = (ih3(yl + x0) * a.x + ih3(yl + x1) * b.x) * wl.y;
+    r += (ih3(yr + x0) * a.x + ih3(yr + x1) * b.x) * wr.y;
+    r += (ih3(y0 + xl) * (wl.x * inv) + ih3(y0 + x0) * a.x + ih3(y0 + x1) * b.x +
+          ih3(y0 + xr) * (wr.x * inv)) * w0.y;
+    r += (ih3(y1 + xl) * (wl.x * inv) + ih3(y1 + x0) * a.x + ih3(y1 + x1) * b.x +
+          ih3(y1 + xr) * (wr.x * inv)) * w1.y;
+#endif
+    return r;
+}
+#endif
+
+// 5-tap Catmull-Rom of the log InternalHistory at internal position (px, py) (PTX, f32)
+vec3 catmull(float px, float py, float rw, float rh) {
+    vec2 p = vec2(px, py);
+    const vec2 fl = floor(sb(p, vec2(0.5)));
+    vec2 b = ad(fl, vec2(0.5));
+    vec2 t0 = sb(p, b);
+    // the PTX clamps t0 to [0, 1]; here it is already there (or NaN, kept by the clamp too): p is in [0, I] (range test
+    // of hist_sample, I < 2^22), p - 0.5 is exact for p >= 0.25 and floor(p - 0.5) = -1 below, so t0 = p - b is in
+    // [0, 1) up to the rounding of p + 0.5 for p < 0.5, which gives at most 1.0
+    const vec2 t = t0;
+    vec2 t2 = mu(t, t);
+    vec2 t3 = mu(t, t2);
+    vec2 wl = sb(t2, mu(fma(t, t2, t), vec2(0.5)));             // t + t^3 fused (one product operand)
+    vec2 w0 = ad(sb(mu(t3, vec2(1.5)), mu(t2, vec2(2.5))), vec2(1.0));
+    vec2 wr = mu(sb(t3, t2), vec2(0.5));
+    vec2 w1 = sb(sb(sb(vec2(1.0), wl), w0), wr);
+    vec2 wm = ad(w0, w1);
+    float xl = mu(rw, sb(b.x, 1.0)), yt = mu(rh, sb(b.y, 1.0));
+    float xm = mu(rw, ad(b.x, w1.x / wm.x)), ym = mu(rh, ad(b.y, w1.y / wm.y));
+    float xr = mu(rw, ad(b.x, 2.0)), yb = mu(rh, ad(b.y, 2.0));
+    vec4 T0, T1, T2, T3, T4;
+    if (g_side) {
+        // side taps from the centre tap's setup: in texel space xl, xr, yt, yb are k - 1, k + 2 (k = fl) up to the
+        // rounding of rw / rh and the products (< 0.002 texel), so with 8 fraction bits their weight on that axis is
+        // exactly 0 or 1 and the texel is clamp(k - 1) / clamp(k + 2) (checked for every k of every size up to 8192,
+        // rcp +-1 ulp, fused or unfused setup; first failure at 12808): the fast path of the wave test below, always
+        // taken there, without the four setups and the test; the other axis is the centre tap's (same ym / xm)
+        const RrlBl b2 = rrl_bl_setup(vec2(xm, ym), I);
+        const ivec2 c0 = rrl_clampi(b2.i0, I), c1 = rrl_clampi(b2.i0 + 1, I);
+        const ivec2 k = ivec2(fl), lo = rrl_clampi(k - 1, I), hi = rrl_clampi(k + 2, I);
+        T2 = rrl_bl_mix(b2, fetch_ih(c0), fetch_ih(ivec2(c1.x, c0.y)), fetch_ih(ivec2(c0.x, c1.y)), fetch_ih(c1));
+        // f16 texel x weight with 8 fraction bits is exact in f32 (11 + 9 bits), so t0 (1 - f) + t1 f has one
+        // rounding: fma(t1, f, t0 (1 - f)) is the same value, fused or not (one add less per channel)
+#if RRL_BL_MODEL
+        T0 = rrl_bl_f16_2(b2.k.y, fetch_ih(ivec2(lo.x, c0.y)), fetch_ih(ivec2(lo.x, c1.y)));
+        T4 = rrl_bl_f16_2(b2.k.y, fetch_ih(ivec2(hi.x, c0.y)), fetch_ih(ivec2(hi.x, c1.y)));
+        T1 = rrl_bl_f16_2(b2.k.x, fetch_ih(ivec2(c0.x, lo.y)), fetch_ih(ivec2(c1.x, lo.y)));
+        T3 = rrl_bl_f16_2(b2.k.x, fetch_ih(ivec2(c0.x, hi.y)), fetch_ih(ivec2(c1.x, hi.y)));
+#else
+        const vec2 g = 1.0 - b2.f;
+        T0 = fma(fetch_ih(ivec2(lo.x, c1.y)), vec4(b2.f.y), fetch_ih(ivec2(lo.x, c0.y)) * g.y);
+        T4 = fma(fetch_ih(ivec2(hi.x, c1.y)), vec4(b2.f.y), fetch_ih(ivec2(hi.x, c0.y)) * g.y);
+        T1 = fma(fetch_ih(ivec2(c1.x, lo.y)), vec4(b2.f.x), fetch_ih(ivec2(c0.x, lo.y)) * g.x);
+        T3 = fma(fetch_ih(ivec2(c1.x, hi.y)), vec4(b2.f.x), fetch_ih(ivec2(c0.x, hi.y)) * g.x);
+#endif
+    } else
+    {
+    const RrlBl b0 = rrl_bl_setup(vec2(xl, ym), I), b1 = rrl_bl_setup(vec2(xm, yt), I);
+    const RrlBl b3 = rrl_bl_setup(vec2(xm, yb), I), b4 = rrl_bl_setup(vec2(xr, ym), I);
+    if (subgroupAll(bl_01(b0.f.x) && bl_01(b4.f.x) && bl_01(b1.f.y) && bl_01(b3.f.y))) {
+        T0 = bl_ih_axis(b0, true); T4 = bl_ih_axis(b4, true); T1 = bl_ih_axis(b1, false); T3 = bl_ih_axis(b3, false);
+    } else {
+        RRL_BILINEAR(T0, fetch_ih, vec2(xl, ym), I, false);
+        RRL_BILINEAR(T1, fetch_ih, vec2(xm, yt), I, false);
+        RRL_BILINEAR(T3, fetch_ih, vec2(xm, yb), I, false);
+        RRL_BILINEAR(T4, fetch_ih, vec2(xr, ym), I, false);
+    }
+    RRL_BILINEAR(T2, fetch_ih, vec2(xm, ym), I, false);
+    }
+    float s0 = mu(wl.x, wm.y), s1 = mu(wl.y, wm.x), s2 = mu(wm.x, wm.y), s3 = mu(wr.y, wm.x), s4 = mu(wr.x, wm.y);
+    vec3 acc = mu(T0.xyz, vec3(s0));
+    acc = fma(T1.xyz, vec3(s1), acc);
+    acc = fma(T2.xyz, vec3(s2), acc);
+    acc = fma(T3.xyz, vec3(s3), acc);
+    acc = fma(T4.xyz, vec3(s4), acc);
+    float ws = ad(s1, s0);                                       // two products: no fusion
+    ws = fma(wm.x, wm.y, ws);
+    ws = fma(wr.y, wm.x, ws);
+    ws = fma(wr.x, wm.y, ws);
+    return mu(acc, vec3(1.0 / ws));
+}
+
+struct Cand { vec2 mv; float f; };
+
+// history sample: linear colour (divided by the last exposure), or the raw render colour outside / on reset.
+// Position: mvlo X + mv (the dilated / eroded / filtered vector, internal px); mvhi fma(s, mv, X), mv the output-size
+// texel as read and s its scale (PTX rrlite_post_*_mvhi: fma.rn(scale, mv + bias, X))
+vec3 hist_sample(vec2 mv, vec2 s, bool hi, float X, float Y, ivec2 pt, float ep, float rw, float rh) {
+    float qx, qy;
+    if (hi) {
+        precise float a = fma(s.x, mv.x, X);
+        precise float b = fma(s.y, mv.y, Y);
+        qx = a, qy = b;
+    } else {
+        qx = ad(X, mv.x), qy = ad(mv.y, Y);
+    }
+#if defined(FAST) && !defined(RRL_LDR)
+    // FAST: the sample already x exposure (the caller's H): colour x e, history decoded x e / ep in its fma
+    if (qx < 0.0 || qx > float(I.x) || qy < 0.0 || qy > float(I.y) || g_reset != 0) return color_at(pt) * g_e;
+#else
+    if (qx < 0.0 || qx > float(I.x) || qy < 0.0 || qy > float(I.y) || g_reset != 0) return color_at(pt);
+#endif
+#if RRL_CR_DIRECT
+    vec3 v = catmull_fast(qx, qy);
+#else
+    vec3 v = catmull(qx, qy, rw, rh);
+#endif
+#ifdef RRL_LDR
+    return v;
+#endif
+#ifdef FAST
+    if (!(ep > 0.0)) return v * g_e;
+    return dec3s(v, g_sc);
+#else
+    if (!(ep > 0.0)) return v;
+    return mu(dec3(v), vec3(1.0 / ep));
+#endif
+}
+
+void main() {
+    F = RRL_F;
+    R = F.render;
+    I = F.internal;
+    g_ihp = F.ih_prev, g_mvn = F.mvn, g_color = F.color, g_reset = F.reset;
+    // side taps of catmull(): bound checked for every size (8 fraction bits: up to 8192; the measured filter, whose
+    // coordinate keeps 21 fraction bits of u: up to 3924, first failure at 3925, larger sizes take the wave test)
+    g_side = RRL_BL_MODEL != 0 ? max(I.x, I.y) <= 3924 : RRL_BL_FRAC == 8 && max(I.x, I.y) <= 8192;
+#ifdef VIN
+    g_corg = F.corg, g_morg = F.morg;
+#endif
+    const uint64_t a_mvd = F.mvd_cur, a_mve = F.mve, a_mv = F.mv, a_ihc = F.ih_cur, a_ohr = F.ohr, a_dsh = F.dsh;
+    const int mv_hi = F.mv_hi;
+    const ivec2 OS = F.outsz;
+    const vec2 mv_scale = F.mv_scale;
+    const float gate = F.gate;
+    const ivec2 gid = ivec2(gl_WorkGroupID.xy), lid = ivec2(gl_LocalInvocationID.xy);
+    const int x = gid.x * 16 + lid.x, t = gid.y * 16 + lid.y, ye = 2 * t, yo = ye + 1;
+#if RRL_POST_HOIST
+    const float sxl = RPX.pscale.x, syl = RPX.pscale.y;
+#else
+    const float sxl = div_rn(float(R.x), float(I.x)), syl = div_rn(float(R.y), float(I.y));
+#endif
+    // mvhi scale internal / output x mv_scale, rounded as the host computes it (the GPU's a / b gives 1.4999999 for 2880 / 1920)
+    const vec2 hs = mu(vec2(div_rn(float(I.x), float(OS.x)), div_rn(float(I.y), float(OS.y))), mv_scale);
+    const float jx = F.jitter.x, jy = F.jitter.y;
+#ifdef RRL_LDR
+    const float e = 1.0, ep = 1.0;
+#else
+    float e = RF32(F.expo_cur).v[0], ep = RF32(F.expo_prev).v[0];
+    e = e == 0.0 ? 1.0 : e;
+    ep = ep == 0.0 ? 1.0 : ep;
+#endif
+#ifdef FAST
+    g_e = e, g_sc = 0.01 * (e / ep);
+#endif
+
+    // 1. render tile (PTX: s_color_mvec_x, s_mvec_yz_ajab_xy, s_ajab_z_aniso)
+    const int r1 = int(mu(sxl, float(gid.x * 16))), r2 = int(mu(syl, float(2 * gid.y * 16)));
+    // only the part the splat reads: up to the tap window of the group's last column / even row (same expressions as
+    // in 2.), so 1 pass of the 256 threads instead of 2 below DLAA ratios
+    const int ncol = min(TW, int(floor(fma(float(gid.x * 16 + 15) + 0.5, sxl, jx) - 0.5)) + K1 - (r1 - 2) + 1);
+    const int nrow = min(TH, int(floor(fma(syl, float(2 * (gid.y * 16 + 15)) + 0.5, jy) - 0.5)) + K1 - (r2 - 2) + 1);
+    const float rnc = 1.0 / float(ncol);
+    for (int i = int(gl_LocalInvocationIndex); i < ncol * nrow; i += 256) {
+#if RRL_MUL24
+        // i / ncol through the f32 reciprocal (i < 448, ncol <= 16: the + 0.5 keeps every quotient off the boundary)
+        const int ir = int((float(i) + 0.5) * rnc), ic = i - (ir & 511) * (ncol & 31), ti = ir * TW + ic;
+#else
+        const int ic = i % ncol, ir = i / ncol, ti = ir * TW + ic;
+#endif
+        ivec2 q = clamp(ivec2(r1 - 2 + ic, r2 - 2 + ir), ivec2(0), R - 1);
+        int pi = rowi(q.y, R.x, q.x);
+        vec4 c = vec4(col_at(q));
+        vec3 lc;
+        for (int ch = 0; ch < 3; ++ch) {
+#ifdef RRL_LDR
+            float v = c[ch] > 32752.0 ? 32752.0 : c[ch];
+            lc[ch] = isnan(c[ch]) ? 0.0 : v;
+#else
+            float v = mu(e, c[ch]);
+            v = v > 32752.0 ? 32752.0 : v;
+            lc[ch] = isnan(v) ? 0.0 : enc(v);
+#endif
+        }
+        uint mw = ld_u(F.mvec, pi), aw = ld_u(F.ajab, pi);
+        vec4 an = vec4(ld_h4(F.aniso, pi));
+        f16vec3 mv = f16vec3(vec3(float(mw & 255u), float((mw >> 8) & 255u), float((mw >> 16) & 255u)) / 255.0);
+        f16vec3 aj = f16vec3(vec3(float(aw & 255u), float((aw >> 8) & 255u), float((aw >> 16) & 255u)) / 255.0);
+        float pa = mu(an.x, AN_XY), pb = mu(an.y, AN_XY), pc = mu(an.z, AN_Z);
+        s_col_mx[ti] = f16vec4(f16vec3(lc), mv.x);
+        s_my_aj[ti] = f16vec4(mv.y, mv.z, aj.x, aj.y);
+        s_az_an[ti] = f16vec4(aj.z, float16_t(pa), float16_t(pb), float16_t(pc));
+    }
+    barrier();
+
+    const bool valid = x < I.x && ye < I.y;
+    const bool odd = valid && yo < I.y;
+    vec3 o1sum = vec3(0.0);
+    int cnt = 0;
+    if (valid) {
+        // 2. splat
+        const float fx = fma(float(x) + 0.5, sxl, jx), fe = fma(syl, float(ye) + 0.5, jy), fo = fma(syl, float(yo) + 0.5, jy);
+        const int r6 = int(floor(fx - 0.5)), r8 = int(floor(fe - 0.5)), r9 = int(floor(fo - 0.5));
+        float dxf = sb(float(r6) + 0.5, fx), def_ = sb(float(r8) + 0.5, fe), dof_ = sb(float(r9) + 0.5, fo);
+        float16_t dx0 = float16_t(dxf), dye = float16_t(def_), dyo = float16_t(dof_);
+        if (r8 != r9) dyo = ha(dyo, float16_t(-1.0));
+        // both rows at once in f16x2 (x = even row, y = odd row, as the PTX): the same per-lane f16 operations, packed
+        f16vec2 acc2[9];
+        [[unroll]] for (int c = 0; c < 9; ++c) acc2[c] = f16vec2(0.0);
+        float wsum[2] = float[2](0.0, 0.0);
+        const f16vec2 dy01 = f16vec2(dye, dyo);
+#if RRL_SPLAT_LOOP
+        // a real loop over the columns: the compiler otherwise hoists every tap's LDS reads (L: 16 x 3 x 8 bytes in
+        // VGPRs, 137 of them, 10 waves)
+        [[dont_unroll]]
+#else
+        [[unroll]]
+#endif
+        for (int k = -1; k <= K1; ++k) {
+            const float16_t dxk = dx0 + float16_t(k);
+            const float16_t dx2 = dxk * dxk;
+            [[unroll]] for (int j = -1; j <= K1; ++j) {
+                int ti = (r8 + j - (r2 - 2)) * TW + (r6 + k - (r1 - 2));
+                f16vec4 A = s_col_mx[ti], B = s_my_aj[ti], C = s_az_an[ti];
+                float16_t vals[9] = float16_t[9](A.x, A.y, A.z, A.w, B.x, B.y, B.z, B.w, C.x);
+                const float16_t ea = dx2 * C.y;
+                const f16vec2 dy = dy01 + float16_t(j);
+                const f16vec2 dy2 = dy * dy, dxdy = dxk * dy;
+                f16vec2 ee = fma(dxdy, f16vec2(C.w), fma(dy2, f16vec2(C.z), f16vec2(ea)));
+                // ee <= 0.55 (a negative semi-definite form of the head's aniso plus f16 rounding): f16 exp2 (the weights
+                // were f16 anyway), the sum in f32
+                const f16vec2 w16 = exp2(ee);
+                [[unroll]] for (int c = 0; c < 9; ++c) acc2[c] = fma(w16, f16vec2(vals[c]), acc2[c]);
+                wsum[0] += float(w16.x);
+                wsum[1] += float(w16.y);
+            }
+        }
+        float16_t acc[2][9];
+        [[unroll]] for (int c = 0; c < 9; ++c) acc[0][c] = acc2[c].x, acc[1][c] = acc2[c].y;
+
+        // 3. per row: candidates, history, blend, stores
+        const float rw = rcp_rn(float(I.x)), rh = rcp_rn(float(I.y));
+#if RRL_POST_HOIST
+        const float iw = RPX.pinv.x, ih = RPX.pinv.y;
+#else
+        const float iw = rcp_rn(float(R.x)), ih = rcp_rn(float(R.y));
+#endif
+        [[unroll]] for (int h = 0; h < 2; ++h) {
+            if (h == 1 && !odd) break;
+            const int y = h == 0 ? ye : yo;
+            const float fy = h == 0 ? fe : fo;
+            const float r = 1.0 / wsum[h];
+            vec3 ncol = mu(vec3(float(acc[h][0]), float(acc[h][1]), float(acc[h][2])), vec3(r));
+            vec3 nmv = mu(vec3(float(acc[h][3]), float(acc[h][4]), float(acc[h][5])), vec3(r));
+            float ajx = mu(r, float(acc[h][6])), ajy = mu(r, float(acc[h][7])), ajz = mu(r, float(acc[h][8]));
+#ifdef RRL_LDR
+            vec3 net = ncol;
+#else
+            vec3 net = dec3(ncol);
+#endif
+            // MV candidates: dilated (point, zero outside), non-dilated (filtered, clamp), eroded (point, clamp)
+            ivec2 pt = ivec2(int(floor(fx)), int(floor(fy)));
+            vec2 mdil, mero;
+            vec4 mn4;
+            if (mv_hi != 0) {
+                // rrlite_post_*_mvhi: one MV, the output-res texel trunc(div.approx(X, Wi) ow) (clamped), for all three
+                // candidates, unscaled (hist_sample fuses the scale): the RTX rcp.approx of the internal size is the
+                // RN reciprocal for the usual sizes (numprobe tables), the GPU's a / b is not (1080p: 1 column in 3)
+                const ivec2 O = OS;
+                ivec2 qi = clamp(ivec2(int(mu(mu(float(x) + 0.5, rcp_rn(float(I.x))), float(O.x))), int(mu(mu(float(y) + 0.5, rcp_rn(float(I.y))), float(O.y)))),
+                                 ivec2(0), O - 1);
+#ifdef VIN
+                vec2 vh = texelFetch(rrl_views[2], qi + g_morg, 0).xy;
+#else
+                vec2 vh = vec2(RF32(a_mv).v[2 * (qi.y * O.x + qi.x)], RF32(a_mv).v[2 * (qi.y * O.x + qi.x) + 1]);
+#endif
+                mdil = vh, mero = vh, mn4 = vec4(vh, 0.0, 0.0);
+            } else {
+                mdil = rrl_inside(pt, R) ? vec2(ld_h2(a_mvd, rowi(pt.y, R.x, pt.x))) : vec2(0.0);
+                ivec2 pc = rrl_clampi(pt, R);
+                mero = vec2(ld_h2(a_mve, rowi(pc.y, R.x, pc.x)));
+                vec2 uvn = vec2(mu(fx, iw), mu(fy, ih));
+                RRL_BILINEAR(mn4, fetch_mvn, uvn, R, false);
+            }
+            // order of the PTX (setp.geu: ties and NaN keep the earlier candidate)
+            Cand best = Cand(mdil, nmv.x), sec = Cand(mn4.xy, nmv.y);
+            if (!(best.f >= sec.f)) { Cand tmp = best; best = sec; sec = tmp; }
+            Cand c3 = Cand(mero, nmv.z);
+            Cand s2 = (sec.f >= c3.f) ? sec : c3;
+            if (best.f >= s2.f) sec = s2; else { sec = best; best = s2; }
+            float m1 = fma(best.f, 1.1, -0.05), m2 = fma(sec.f, 1.1, -0.05);
+            const float X = float(x) + 0.5, Y = float(y) + 0.5;
+            float sm1 = clamp(m1, 0.0, 1.0), sm2 = clamp(m2, 0.0, 1.0);
+            float rs = 1.0 / max(ad(sm1, sm2), 1e-10);
+            float w2 = mu(sm2, rs), w1 = mu(sm1, rs);
+            if (w2 < uintBitsToFloat(0x3B808081u)) { w2 = 0.0; w1 = 1.0; }
+#ifndef RRL_MV_MERGE
+#define RRL_MV_MERGE 0.5   // lm-fast idea 101 (0: only equal vectors)
+#endif
+            // second candidate within RRL_MV_MERGE px of the first (mvhi: always the same vector): one history sample at the
+            // blended vector instead of two blended samples (equal to first order in the distance; exact when equal)
+            const vec2 dmv = sec.mv - best.mv;
+            const bool mrg = max(abs(dmv.x), abs(dmv.y)) <= RRL_MV_MERGE;
+            vec3 s1v = hist_sample(mrg ? fma(vec2(w2), dmv, best.mv) : best.mv, hs, mv_hi != 0, X, Y, pt, ep, rw, rh);
+            vec3 s2v = w2 > 0.0 && !mrg ? hist_sample(sec.mv, hs, mv_hi != 0, X, Y, pt, ep, rw, rh) : s1v;
+            vec3 hp = fma(vec3(w1), s1v, mu(vec3(w2), s2v));
+#if defined(RRL_LDR) || defined(FAST)
+            vec3 H = hp;
+#else
+            vec3 H = mu(vec3(e), hp);
+#endif
+            float g = clamp(mu(mu(gate, wsum[h]), ajx), 0.0, 1.0);
+            float omy = fma(-r, float(acc[h][7]), 1.0), omz = fma(-r, float(acc[h][8]), 1.0);   // 1 - ajab (fused)
+            float a1 = fma(g, omy, ajy), a2 = fma(g, omz, ajz);
+#if defined(RRL_LDR) || defined(FAST)
+            vec3 d = sb(net, hp);
+#else
+            vec3 d = fma(-vec3(e), hp, net);                                                  // net - H (fused)
+#endif
+            vec3 out1 = fma(d, vec3(a1), H);
+            vec3 out2 = fma(d, vec3(a2), H);
+            float c1 = ad(out1.z, ad(out1.x, out1.y)), c2 = ad(out2.z, ad(out2.x, out2.y));
+            if (!(abs(c1) <= uintBitsToFloat(0x7F800000u))) out1 = net;
+            if (!(abs(c2) <= uintBitsToFloat(0x7F800000u))) out2 = net;
+            o1sum = ad(o1sum, out1);
+            ++cnt;
+#ifdef RRL_LDR
+            vec3 l1 = out1;
+#else
+            vec3 l1 = vec3(enc(out1.x), enc(out1.y), enc(out1.z));
+#endif
+            // f16 toward zero as the RTX store (it matters: round to nearest drifts ~0.3-0.4 dB from the RTX over the
+            // history): the f32 bits below the f16 mantissa cleared, then an exact conversion (normal f16 range)
+            st_h4(a_ihc, rowi(y, I.x, x), f16vec4(f16vec3(uintBitsToFloat(floatBitsToUint(l1) & 0xFFFFE000u)), float16_t(0.0)));
+            uint pk = 0u;
+            for (int ch = 0; ch < 3; ++ch) {
+                float mx = ch < 2 ? 2047.0 : 1023.0;
+#ifdef RRL_LDR
+                float v = fma(out2[ch], mx, 0.5);
+#else
+#ifdef FAST
+                float v = fma(log2(max(fma(out2[ch], 100.0, 1.0), 1e-4)) * (K030103 * K036 * INV245), mx, 0.5);
+#else
+                float v = fma(mu(enc(out2[ch]), INV245), mx, 0.5);
+#endif
+#endif
+                uint u = uint(min(max(v, 0.0), mx));
+                pk |= u << (ch == 0 ? 0 : (ch == 1 ? 11 : 22));
+            }
+            st_u(a_ohr, rowi(y, I.x, x), pk);
+        }
+    }
+
+    // 4. DownsampledHistory: the 2x2 quad of out1 (this thread's rows + the neighbour column, shfl xor 1)
+    vec3 po = vec3(subgroupShuffleXor(o1sum.x, 1u), subgroupShuffleXor(o1sum.y, 1u), subgroupShuffleXor(o1sum.z, 1u));
+    int pcnt = subgroupShuffleXor(cnt, 1u);
+    if (!valid || (x & 1) != 0) return;
+    if ((x ^ 1) < I.x) {
+        o1sum = ad(o1sum, po);
+        cnt += pcnt;
+    }
+    const ivec2 D = ivec2((I.x + 1) / 2, (I.y + 1) / 2);
+    const int dx = x >> 1, dy = ye >> 1;
+    if (dx >= D.x || dy >= D.y || cnt < 1) return;
+    vec3 m = mu(o1sum, vec3(1.0 / float(cnt)));
+    uint pk = 0u;
+    for (int ch = 0; ch < 3; ++ch) {
+#ifdef RRL_LDR
+        float v = m[ch];
+#else
+        float v = mu(enc(m[ch]), INV245);
+#endif
+        float a = floor(clamp(v, 0.0, 1.0) * 16384.0);              // UNORM10 store of the RTX 50: 14 fraction bits
+        pk |= uint(floor((a * 1023.0 + 8192.0) / 16384.0)) << (10 * ch);
+    }
+    st_u(a_dsh, rowi(dy, D.x, dx), pk);
+}
