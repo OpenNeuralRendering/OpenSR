@@ -60,6 +60,11 @@ ivec4 rrl_bl_w(RrlBl b) {
     return ivec4(256 - b.k.x - b.k.y + w11, b.k.x - w11, b.k.y - w11, w11);
 }
 
+// f16 of an f32 value with ties away from zero, back as f32. The values here are exact multiples of 2^(e - 22) with |v| <
+// 2^(e + 1) (e of the largest texel), so a tie of the f16 rounding is never 1 f32 ulp above v: v moved 1 ulp away from
+// zero (its bits + 1) rounds to nearest even exactly as v rounds away from zero (the f16 conversion; f16 denormals kept)
+vec4 rrl_f16_rna(vec4 v) { return vec4(f16vec4(uintBitsToFloat(floatBitsToUint(v) + 1u))); }
+
 // The four channels of an f16 texture at once; the texels are f16 values (finite). Taps of weight 0 are left out
 // (also of the largest magnitude); every step below is exact in f32 up to the final rounding: |t| 2^(14 - e) < 2^15
 // truncated, products with the weights < 2^23, their sum < 2^24, then scaled by a power of two
@@ -67,30 +72,23 @@ vec4 rrl_bl_f16(ivec4 W, vec4 t00, vec4 t10, vec4 t01, vec4 t11) {
     t00 = W.x > 0 ? t00 : vec4(0.0), t10 = W.y > 0 ? t10 : vec4(0.0);
     t01 = W.z > 0 ? t01 : vec4(0.0), t11 = W.w > 0 ? t11 : vec4(0.0);
     const vec4 m = max(max(abs(t00), abs(t10)), max(abs(t01), abs(t11)));
-    const ivec4 eb = max((floatBitsToInt(m) >> 23) & 255, 127 - 24);                  // biased exponent (0 -> any)
-    const vec4 up = intBitsToFloat((2 * 127 + 14 - eb) << 23);                        // 2^(14 - e)
-    const vec4 dn = intBitsToFloat((eb - 22) << 23);                                  // 2^(e - 22)
-    const vec4 acc = trunc(t00 * up) * float(W.x) + trunc(t10 * up) * float(W.y) + trunc(t01 * up) * float(W.z) +
-                     trunc(t11 * up) * float(W.w);
-    const vec4 v = acc * dn;
-    const vec4 av = abs(v);
-    // f16 with ties away from zero: the magnitude's f32 bits rounded at bit 13 (normal f16), 2^-24 steps below 2^-14
-    const vec4 rn = uintBitsToFloat((floatBitsToUint(av) + 0x1000u) & ~0x1FFFu);
-    const vec4 rs = floor(av * 16777216.0 + 0.5) * (1.0 / 16777216.0);
-    return mix(rs, rn, greaterThanEqual(av, vec4(1.0 / 16384.0))) * sign(v);
+    const uvec4 eb = max(floatBitsToUint(m) & 0x7F800000u, uvec4(103u << 23));   // exponent field (0 -> any)
+    const vec4 up = uintBitsToFloat((268u << 23) - eb);                             // 2^(14 - e)
+    const vec4 dn = uintBitsToFloat(eb - (22u << 23));                              // 2^(e - 22)
+    vec4 acc = trunc(t00 * up) * float(W.x);
+    acc = fma(trunc(t10 * up), vec4(float(W.y)), acc);
+    acc = fma(trunc(t01 * up), vec4(float(W.z)), acc);
+    acc = fma(trunc(t11 * up), vec4(float(W.w)), acc);
+    return rrl_f16_rna(acc * dn);
 }
 
 // the same when one axis has weight 0 / 256: two texels, weights 256 - k and k (rrl_bl_f16 with the others at 0)
 vec4 rrl_bl_f16_2(int k, vec4 t0, vec4 t1) {
     t0 = k < 256 ? t0 : vec4(0.0), t1 = k > 0 ? t1 : vec4(0.0);
     const vec4 m = max(abs(t0), abs(t1));
-    const ivec4 eb = max((floatBitsToInt(m) >> 23) & 255, 127 - 24);
-    const vec4 up = intBitsToFloat((2 * 127 + 14 - eb) << 23);
-    const vec4 v = (trunc(t0 * up) * float(256 - k) + trunc(t1 * up) * float(k)) * intBitsToFloat((eb - 22) << 23);
-    const vec4 av = abs(v);
-    const vec4 rn = uintBitsToFloat((floatBitsToUint(av) + 0x1000u) & ~0x1FFFu);
-    const vec4 rs = floor(av * 16777216.0 + 0.5) * (1.0 / 16777216.0);
-    return mix(rs, rn, greaterThanEqual(av, vec4(1.0 / 16384.0))) * sign(v);
+    const uvec4 eb = max(floatBitsToUint(m) & 0x7F800000u, uvec4(103u << 23));
+    const vec4 up = uintBitsToFloat((268u << 23) - eb);
+    return rrl_f16_rna(fma(trunc(t1 * up), vec4(float(k)), trunc(t0 * up) * float(256 - k)) * uintBitsToFloat(eb - (22u << 23)));
 }
 
 vec4 rrl_bl_mix(RrlBl b, vec4 t00, vec4 t10, vec4 t01, vec4 t11) {

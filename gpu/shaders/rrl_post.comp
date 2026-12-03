@@ -17,7 +17,6 @@
 #extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
-#extension GL_KHR_shader_subgroup_vote : require
 #extension GL_EXT_control_flow_attributes : require
 #include "rrl_common.glsl"
 #include "rrl_frame.glsl"
@@ -160,30 +159,6 @@ vec3 color_at(ivec2 p) {            // raw render colour (point, clamped)
     return vec3(col_at(p).xyz);
 }
 
-// Bilinear read of the InternalHistory when the filter weight on one axis is exactly 0 or 1 (CX: x, else y), as
-// RRL_BILINEAR: rrl_bl_mix then gives the kept texel of that axis exactly (t * 1 + t * 0 = t, t finite, separate
-// roundings), so only the lerp of the other axis is left (two reads), the same expression rrl_bl_mix has per axis. The Catmull-Rom side taps (T0 / T4 in x, T1 / T3 in y) sit on texel centres: with the
-// rounded weights of rrl_filter.glsl that axis has weight 0 or 1 (checked per wave, else the general path).
-vec4 bl_ih_axis(RrlBl b, bool CX) {
-    ivec2 c0 = rrl_clampi(b.i0, I), c1 = rrl_clampi(b.i0 + 1, I);
-    if (CX) {
-        const int cx = b.f.x == 0.0 ? c0.x : c1.x;
-        const vec4 a = fetch_ih(ivec2(cx, c0.y)), c = fetch_ih(ivec2(cx, c1.y));
-#if RRL_BL_MODEL
-        return rrl_bl_f16_2(b.k.y, a, c);   // the other column has weight 0
-#else
-        return a * (1.0 - b.f.y) + c * b.f.y;
-#endif
-    }
-    const int cy = b.f.y == 0.0 ? c0.y : c1.y;
-    const vec4 a = fetch_ih(ivec2(c0.x, cy)), c = fetch_ih(ivec2(c1.x, cy));
-#if RRL_BL_MODEL
-    return rrl_bl_f16_2(b.k.x, a, c);
-#else
-    return a * (1.0 - b.f.x) + c * b.f.x;
-#endif
-}
-bool bl_01(float f) { return f == 0.0 || f == 1.0; }
 
 #ifndef RRL_CR_DIRECT
 #if RRL_BL_MODEL
@@ -275,8 +250,8 @@ vec3 catmull(float px, float py, float rw, float rh) {
         // side taps from the centre tap's setup: in texel space xl, xr, yt, yb are k - 1, k + 2 (k = fl) up to the
         // rounding of rw / rh and the products (< 0.002 texel), so with 8 fraction bits their weight on that axis is
         // exactly 0 or 1 and the texel is clamp(k - 1) / clamp(k + 2) (checked for every k of every size up to 8192,
-        // rcp +-1 ulp, fused or unfused setup; first failure at 12808): the fast path of the wave test below, always
-        // taken there, without the four setups and the test; the other axis is the centre tap's (same ym / xm)
+        // rcp +-1 ulp, fused or unfused setup; first failure at 12808): two reads per side tap; the other axis is the centre tap's
+        // (same ym / xm)
         const RrlBl b2 = rrl_bl_setup(vec2(xm, ym), I);
         const ivec2 c0 = rrl_clampi(b2.i0, I), c1 = rrl_clampi(b2.i0 + 1, I);
         const ivec2 k = ivec2(fl), lo = rrl_clampi(k - 1, I), hi = rrl_clampi(k + 2, I);
@@ -295,19 +270,26 @@ vec3 catmull(float px, float py, float rw, float rh) {
         T1 = fma(fetch_ih(ivec2(c1.x, lo.y)), vec4(b2.f.x), fetch_ih(ivec2(c0.x, lo.y)) * g.x);
         T3 = fma(fetch_ih(ivec2(c1.x, hi.y)), vec4(b2.f.x), fetch_ih(ivec2(c0.x, hi.y)) * g.x);
 #endif
-    } else
-    {
-    const RrlBl b0 = rrl_bl_setup(vec2(xl, ym), I), b1 = rrl_bl_setup(vec2(xm, yt), I);
-    const RrlBl b3 = rrl_bl_setup(vec2(xm, yb), I), b4 = rrl_bl_setup(vec2(xr, ym), I);
-    if (subgroupAll(bl_01(b0.f.x) && bl_01(b4.f.x) && bl_01(b1.f.y) && bl_01(b3.f.y))) {
-        T0 = bl_ih_axis(b0, true); T4 = bl_ih_axis(b4, true); T1 = bl_ih_axis(b1, false); T3 = bl_ih_axis(b3, false);
-    } else {
-        RRL_BILINEAR(T0, fetch_ih, vec2(xl, ym), I, false);
-        RRL_BILINEAR(T1, fetch_ih, vec2(xm, yt), I, false);
-        RRL_BILINEAR(T3, fetch_ih, vec2(xm, yb), I, false);
-        RRL_BILINEAR(T4, fetch_ih, vec2(xr, ym), I, false);
     }
-    RRL_BILINEAR(T2, fetch_ih, vec2(xm, ym), I, false);
+    else {
+        // larger sizes: a side tap's weight on its own axis may be 1 / 256 off 0 or 1 (the 21-bit coordinate), so each
+        // takes its 4 texels per lane; its other axis is the centre tap's (same ym / xm, same setup): the same bits as
+        // RRL_BILINEAR at (xl, ym), (xm, yt), (xm, yb), (xr, ym)
+        const RrlBl b2 = rrl_bl_setup(vec2(xm, ym), I);
+        const ivec2 c0 = rrl_clampi(b2.i0, I), c1 = rrl_clampi(b2.i0 + 1, I);
+        T2 = rrl_bl_mix(b2, fetch_ih(c0), fetch_ih(ivec2(c1.x, c0.y)), fetch_ih(ivec2(c0.x, c1.y)), fetch_ih(c1));
+        const RrlBl bl = rrl_bl_setup(vec2(xl, ym), I), br = rrl_bl_setup(vec2(xr, ym), I);
+        const RrlBl bt = rrl_bl_setup(vec2(xm, yt), I), bb = rrl_bl_setup(vec2(xm, yb), I);
+        const ivec4 s = ivec4(bl.i0.x, br.i0.x, bt.i0.y, bb.i0.y), m = ivec4(I.x - 1, I.x - 1, I.y - 1, I.y - 1);
+        const ivec4 a = clamp(s, ivec4(0), m), z = clamp(s + 1, ivec4(0), m);
+        T0 = rrl_bl_f16(rrl_bl_w(RrlBl(bl.i0, bl.f, ivec2(bl.k.x, b2.k.y))), fetch_ih(ivec2(a.x, c0.y)), fetch_ih(ivec2(z.x, c0.y)),
+                        fetch_ih(ivec2(a.x, c1.y)), fetch_ih(ivec2(z.x, c1.y)));
+        T4 = rrl_bl_f16(rrl_bl_w(RrlBl(br.i0, br.f, ivec2(br.k.x, b2.k.y))), fetch_ih(ivec2(a.y, c0.y)), fetch_ih(ivec2(z.y, c0.y)),
+                        fetch_ih(ivec2(a.y, c1.y)), fetch_ih(ivec2(z.y, c1.y)));
+        T1 = rrl_bl_f16(rrl_bl_w(RrlBl(bt.i0, bt.f, ivec2(b2.k.x, bt.k.y))), fetch_ih(ivec2(c0.x, a.z)), fetch_ih(ivec2(c1.x, a.z)),
+                        fetch_ih(ivec2(c0.x, z.z)), fetch_ih(ivec2(c1.x, z.z)));
+        T3 = rrl_bl_f16(rrl_bl_w(RrlBl(bb.i0, bb.f, ivec2(b2.k.x, bb.k.y))), fetch_ih(ivec2(c0.x, a.w)), fetch_ih(ivec2(c1.x, a.w)),
+                        fetch_ih(ivec2(c0.x, z.w)), fetch_ih(ivec2(c1.x, z.w)));
     }
     float s0 = mu(wl.x, wm.y), s1 = mu(wl.y, wm.x), s2 = mu(wm.x, wm.y), s3 = mu(wr.y, wm.x), s4 = mu(wr.x, wm.y);
     vec3 acc = mu(T0.xyz, vec3(s0));
@@ -359,14 +341,56 @@ vec3 hist_sample(vec2 mv, vec2 s, bool hi, float X, float Y, ivec2 pt, float ep,
 #endif
 }
 
+#ifdef RRL_RNA_CHECK
+// development: rrl_f16_rna against the rounding it replaced, on v = acc 2^(e - 22) (acc < 2^23, e -24..14, both signs);
+// a mismatch zeroes this thread's OutputHistRes stores (the frames then differ from the base run)
+vec4 rna_old(vec4 v) {
+#ifdef RRL_RNA_NEG
+    return vec4(f16vec4(v));   // control: ties to even
+#endif
+    const vec4 av = abs(v);
+    const vec4 rn = uintBitsToFloat((floatBitsToUint(av) + 0x1000u) & ~0x1FFFu);
+    const vec4 rs = floor(av * 16777216.0 + 0.5) * (1.0 / 16777216.0);
+    return mix(rs, rn, greaterThanEqual(av, vec4(1.0 / 16384.0))) * sign(v);
+}
+bool rna_bad(uint seed) {
+    uint h = seed * 0x9E3779B1u + 0x7F4A7C15u;
+    bool bad = false;
+    for (int i = 0; i < 32; ++i) {
+        vec4 v;
+        for (int c = 0; c < 4; ++c) {
+            h ^= h << 13; h ^= h >> 17; h ^= h << 5;
+            const uint a = h;
+            h ^= h << 13; h ^= h >> 17; h ^= h << 5;
+            const uint b = h;
+            const uint acc = (b & 3u) == 0u ? (a >> 9) & ~0x7FFu : (b & 3u) == 1u ? (a >> 20) : (a >> 9);
+            const int e = int((b >> 2) % 39u) - 24;
+            v[c] = float(acc) * uintBitsToFloat(uint(e - 22 + 127) << 23) * ((b & 0x80000000u) != 0u ? -1.0 : 1.0);
+#ifdef RRL_RNA_ZERO
+            v[c] = uintBitsToFloat(b & 0x80000000u);   // +-0: the sign of a zero result
+#endif
+        }
+        bad = bad || any(notEqual(floatBitsToUint(rna_old(v)), floatBitsToUint(rrl_f16_rna(v))));
+    }
+    return bad;
+}
+bool g_bad;
+#endif
+
+#ifndef RRL_SIDE_MAX
+#define RRL_SIDE_MAX 3924
+#endif
 void main() {
     F = RRL_F;
+#ifdef RRL_RNA_CHECK
+    g_bad = rna_bad(gl_GlobalInvocationID.y * 65536u + gl_GlobalInvocationID.x + uint(F.frame_index) * 0x01000193u);
+#endif
     R = F.render;
     I = F.internal;
     g_ihp = F.ih_prev, g_mvn = F.mvn, g_color = F.color, g_reset = F.reset;
     // side taps of catmull(): bound checked for every size (8 fraction bits: up to 8192; the measured filter, whose
-    // coordinate keeps 21 fraction bits of u: up to 3924, first failure at 3925, larger sizes take the wave test)
-    g_side = RRL_BL_MODEL != 0 ? max(I.x, I.y) <= 3924 : RRL_BL_FRAC == 8 && max(I.x, I.y) <= 8192;
+    // coordinate keeps 21 fraction bits of u: up to 3924, first failure at 3925, larger sizes the per-lane side taps)
+    g_side = RRL_BL_MODEL != 0 ? max(I.x, I.y) <= RRL_SIDE_MAX : RRL_BL_FRAC == 8 && max(I.x, I.y) <= 8192;
 #ifdef VIN
     g_corg = F.corg, g_morg = F.morg;
 #endif
@@ -589,6 +613,9 @@ void main() {
                 uint u = uint(min(max(v, 0.0), mx));
                 pk |= u << (ch == 0 ? 0 : (ch == 1 ? 11 : 22));
             }
+#ifdef RRL_RNA_CHECK
+            if (g_bad) pk = 0u;
+#endif
             st_u(a_ohr, rowi(y, I.x, x), pk);
         }
     }

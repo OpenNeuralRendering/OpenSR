@@ -286,6 +286,7 @@ struct Screen {
 }  // namespace
 
 int main(int argc, char** argv) {
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX);   // a missing DLL fails the run, no dialog
     if (argc < 10) {
         fprintf(stderr, "usage: osr_asi_smoke ngx|direct <kit> <rw> <rh> <ow> <oh> <frames> <jitter file> <out dir> [options]\n");
         return 2;

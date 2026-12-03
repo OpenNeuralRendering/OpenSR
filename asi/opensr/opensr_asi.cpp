@@ -31,7 +31,7 @@ using namespace onr_asi;
 
 namespace {
 
-constexpr const char* kVersion = "0.3.0-asi";
+constexpr const char* kVersion = "0.3.1-asi";
 
 const char* kDefaultIni =
     "; OpenSR plugin for OptiScaler (DLSS Super Resolution presets K / L / M on AMD RX 9000 and RX 7000).\r\n"
