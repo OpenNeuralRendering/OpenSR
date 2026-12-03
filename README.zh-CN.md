@@ -45,7 +45,6 @@ OpenSR 也会出现在 Insert 菜单的超分列表中，并有单独的选项�
 ### 作为官方 OptiScaler 的插件
 
 `OpenSR.asi` 可用于官方原版 OptiScaler（已在 0.9.5 上测试）。在我们的分支里插件会自动关闭，因为 OpenSR 已经内置。
-首次发布前文件名可能还会变化。
 
 1. 把 `plugins\OpenSR.asi` 复制到 OptiScaler 的 `plugins\` 文件夹。
 2. 把 `opensr\`（RX 7000 还有 `opensr-gfx11\`）和 `OpenSR.ini` 复制到 OptiScaler 旁边。

@@ -46,7 +46,7 @@ a de saída, erro), o jogo recebe o FSR pelo resto da sessão.
 ### Como plugin do OptiScaler oficial
 
 O `OpenSR.asi` funciona com o OptiScaler oficial (testado com o 0.9.5). No nosso fork o plugin se desliga sozinho,
-porque o OpenSR já vem embutido. Os nomes de arquivo ainda podem mudar antes do primeiro lançamento.
+porque o OpenSR já vem embutido.
 
 1. Copie `plugins\OpenSR.asi` para a pasta `plugins\` do OptiScaler.
 2. Copie `opensr\` (e `opensr-gfx11\` para RX 7000) e o `OpenSR.ini` para o lado do OptiScaler.
