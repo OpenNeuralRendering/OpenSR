@@ -71,7 +71,7 @@ AT a_q8(float16_t x) { return floate4m3_t(x == x ? clamp(x, float16_t(-448.0), f
 #endif
 
 layout(push_constant, scalar) uniform PC {
-    uint64_t in_, out_, wb;
+    OSR_PC0 uint64_t in_; uint64_t out_, wb;
     int iw, ih;         // input tensor size
     int ow, oh;         // output tensor size
     int o_w, o_b;       // byte offsets of the matrix and the bias in wb

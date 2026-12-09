@@ -69,7 +69,7 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Hl
     ivec2 corg, dorg, morg;   // VIEWS: texel of the game's textures at (0, 0) of the rects (their subrect origin)
     int odirect;        // VIEWS: 1 = store into the game's output texture (rgba16f UAV) at obase, 0 = into outp
 };
-layout(push_constant) uniform PC { uint64_t prm; } pc;
+layout(push_constant) uniform PC { OSR_PC0 uint64_t prm; } pc;
 
 shared f16vec4 sColor[24 * 24];
 shared float sDepth[24 * 24];
@@ -359,9 +359,22 @@ void main() {
             float16_t V[5][5];
             float16_t vm = float16_t(0.0), vn = float16_t(0.0);
             for (int r = 0; r < 5; ++r) {
+#ifdef OSR_RDNA2
+                // RX 6000: the driver merges five f16 loads into a dwordx2 at a 2-byte aligned address, which the
+                // card reads from the dword below. Three aligned dwords instead, the halves picked out
+                int e = hl_mul16(j0 - 1 + r, lw2) + i0 - 1;
+                HlU32 R = HlU32(hl_el(P.luma, e >> 1, 4u));
+                uint w0 = R.v[0], w1 = R.v[1], w2 = R.v[2];
+                if ((e & 1) != 0) w0 = (w0 >> 16) | (w1 << 16), w1 = (w1 >> 16) | (w2 << 16), w2 >>= 16;
+                const f16vec2 h0 = unpackFloat2x16(w0), h1 = unpackFloat2x16(w1);
+                const float16_t Rv[5] = {h0.x, h0.y, h1.x, h1.y, unpackFloat2x16(w2).x};
+#define RV(c) Rv[c]
+#else
                 HlF16 R = HlF16(hl_el(P.luma, hl_mul16(j0 - 1 + r, lw2) + i0 - 1, 2u));
+#define RV(c) R.v[c]
+#endif
                 for (int c = 0; c < 5; ++c) {
-                    V[r][c] = R.v[c];
+                    V[r][c] = RV(c);
                     vm = max(vm, V[r][c]);
                     vn = min(vn, V[r][c]);
                 }

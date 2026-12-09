@@ -18,8 +18,23 @@ set(STAGE ${CMAKE_BINARY_DIR}/stage)
 # OSR_LDS_COPY: the layout-free reference of that set (any GPU, for tests). Neither: the RX 9000 set, unchanged.
 option(OSR_GFX11 "build the RX 7000 (RDNA3) kernel set" OFF)
 option(OSR_LDS_COPY "build the layout-free test kernel set" OFF)
+# RX 6000 (OSR_RDNA2): no matrix instructions, the fragments emulated with v_dot2 (include/osr_frag.glsl) in opensr-gfx103;
+# L / M: the RX 7000 fast-profile kernels ("h8") only
+option(OSR_RDNA2 "build the RX 6000 (RDNA2) kernel set" OFF)
 set(FRAG_DEF)
-if(OSR_GFX11)
+if(OSR_RDNA2)
+    set(SPV_DIR ${STAGE}/opensr-gfx103)
+    set(FRAG_DEF -DOSR_RDNA2=1)
+    option(OSR_RDNA2_A "RX 6000 set: the A rows of every product by shuffles (the layer A reference of the kits)" OFF)
+    if(OSR_RDNA2_A)
+        list(APPEND FRAG_DEF -DOSR_R2_SHUF=1)
+    endif()
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    find_program(SPIRV_OPT spirv-opt HINTS "$ENV{VULKAN_SDK}/Bin" REQUIRED)
+    set(UNROLL_PASSES --merge-return --inline-entry-points-exhaustive --eliminate-dead-functions --private-to-local
+        --eliminate-local-single-block --eliminate-local-single-store --ssa-rewrite --ccp --loop-unroll --ccp
+        --simplify-instructions --eliminate-dead-branches --merge-blocks --eliminate-dead-code-aggressive)
+elseif(OSR_GFX11)
     set(SPV_DIR ${STAGE}/opensr-gfx11)
     set(FRAG_DEF -DOSR_GFX11=1)
 elseif(OSR_LDS_COPY)
@@ -39,15 +54,28 @@ function(spv name src)
     if(FRAG_DEF AND (name MATCHES "f8" OR name MATCHES "tlay"))
         return()
     endif()
+    if(OSR_RDNA2 AND name MATCHES "^rrl_(blk|fc|head)" AND NOT name MATCHES "h8")   # RX 6000: no cooperative matrices
+        return()
+    endif()
     set(o ${SPV_DIR}/${name}.spv)
     set(defs ${FRAG_DEF})
     foreach(d ${ARGN})
         list(APPEND defs -D${d})
     endforeach()
+    if(OSR_RDNA2)   # constant loops unrolled before the driver sees them (cmake/spv_unroll.py)
+        add_custom_command(OUTPUT ${o}
+            COMMAND ${CMAKE_COMMAND} -E make_directory ${SPV_DIR}
+            COMMAND ${GLSLANG} -V --target-env vulkan1.3 ${defs} -I${GPU_SH}/include -o ${o}.0 ${src}
+            COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/cmake/spv_unroll.py ${o}.0 ${o}.0
+            COMMAND ${SPIRV_OPT} --target-env=vulkan1.3 --scalar-block-layout ${UNROLL_PASSES} ${o}.0 -o ${o}
+            COMMAND ${CMAKE_COMMAND} -E rm ${o}.0
+            DEPENDS ${src} ${SHADER_INCLUDES} ${CMAKE_CURRENT_SOURCE_DIR}/cmake/spv_unroll.py VERBATIM)
+    else()
     add_custom_command(OUTPUT ${o}
         COMMAND ${CMAKE_COMMAND} -E make_directory ${SPV_DIR}
         COMMAND ${GLSLANG} -V --target-env vulkan1.3 ${defs} -I${GPU_SH}/include -o ${o} ${src}
         DEPENDS ${src} ${SHADER_INCLUDES} VERBATIM)
+    endif()
     set(SPVS ${SPVS} ${o} PARENT_SCOPE)
 endfunction()
 
@@ -170,8 +198,8 @@ spv(rrl_blk96_2f8tx ${GPU_SH}/rrl_block.comp C=96 MODE=2 RRL_WPG=1 FP8=1 RRL_TLA
 spv(rrl_blk96_2f8txf ${GPU_SH}/rrl_block.comp C=96 MODE=2 RRL_WPG=1 FP8=1 RRL_TLAY=1 FAST=1 NW=2 NOCL=1)
 spv(rrl_blk96_2f8txfc ${GPU_SH}/rrl_block.comp C=96 MODE=2 RRL_WPG=1 FP8=1 RRL_TLAY=1 FAST=1 NW=2)
 spv(rrl_blk128_0f8tx ${GPU_SH}/rrl_block.comp C=128 MODE=0 RRL_WPG=4 FP8=1 RRL_TLAY=1 FAST=1 FX_K32=1 FX_RMS=1 FX_SM=1)
-spv(rrl_blk128_0f8txf ${GPU_SH}/rrl_block.comp C=128 MODE=0 RRL_WPG=4 FP8=1 RRL_TLAY=1 FAST=1 NOCL=1)
-spv(rrl_blk128_0f8txfc ${GPU_SH}/rrl_block.comp C=128 MODE=0 RRL_WPG=4 FP8=1 RRL_TLAY=1 FAST=1)
+spv(rrl_blk128_0f8txf ${GPU_SH}/rrl_block.comp C=128 MODE=0 RRL_WPG=4 FP8=1 RRL_TLAY=1 FAST=1 NOCL=1 TLDS=1)
+spv(rrl_blk128_0f8txfc ${GPU_SH}/rrl_block.comp C=128 MODE=0 RRL_WPG=4 FP8=1 RRL_TLAY=1 FAST=1 TLDS=1)
 spv(rrl_blk64_0m32f8tx ${GPU_SH}/rrl_block.comp C=64 MODE=0 RRL_WPG=1 FP8=1 RRL_TLAY=1 MFUSE=1 MKIN=32 FAST=1 FX_K32=1 FX_RMS=1 FX_SM=1)
 spv(rrl_blk64_0m32f8txf ${GPU_SH}/rrl_block.comp C=64 MODE=0 RRL_WPG=1 FP8=1 RRL_TLAY=1 MFUSE=1 MKIN=32 FAST=1 NW=2 NOCL=1 IN_C32X=1)
 spv(rrl_blk64_0m32f8txfc ${GPU_SH}/rrl_block.comp C=64 MODE=0 RRL_WPG=1 FP8=1 RRL_TLAY=1 MFUSE=1 MKIN=32 FAST=1 NW=2 IN_C32X=1)
@@ -184,7 +212,7 @@ spv(rrl_blk96_0mf8tx ${GPU_SH}/rrl_block.comp C=96 MODE=0 RRL_WPG=1 FP8=1 RRL_TL
 spv(rrl_blk96_0mf8txf ${GPU_SH}/rrl_block.comp C=96 MODE=0 RRL_WPG=1 FP8=1 RRL_TLAY=1 MFUSE=1 MKIN=64 FAST=1 NW=2 NOCL=1)
 spv(rrl_blk96_0mf8txfc ${GPU_SH}/rrl_block.comp C=96 MODE=0 RRL_WPG=1 FP8=1 RRL_TLAY=1 MFUSE=1 MKIN=64 FAST=1 NW=2)
 spv(rrl_blk128_0mf8tx ${GPU_SH}/rrl_block.comp C=128 MODE=0 RRL_WPG=4 FP8=1 RRL_TLAY=1 MFUSE=1 MKIN=96 FAST=1 FX_K32=1 FX_RMS=1 FX_SM=1)
-spv(rrl_blk128_0mf8txf ${GPU_SH}/rrl_block.comp C=128 MODE=0 RRL_WPG=4 FP8=1 RRL_TLAY=1 MFUSE=1 MKIN=96 FAST=1)
+spv(rrl_blk128_0mf8txf ${GPU_SH}/rrl_block.comp C=128 MODE=0 RRL_WPG=4 FP8=1 RRL_TLAY=1 MFUSE=1 MKIN=96 FAST=1 TLDS=1)
 spv(rrl_fc1_32_64 ${GPU_SH}/rrl_fc.comp FC=1 KIN=32 NOUT=64)
 spv(rrl_fc1_64_96 ${GPU_SH}/rrl_fc.comp FC=1 KIN=64 NOUT=96)
 spv(rrl_fc1_96_128 ${GPU_SH}/rrl_fc.comp FC=1 KIN=96 NOUT=128)
@@ -271,6 +299,27 @@ if(OSR_RRL_POST AND EXISTS ${GPU_SH}/rrl_post.comp)
     spv(rrl_post3_ldr_b0 ${GPU_SH}/rrl_post.comp TAPS=3 RRL_LDR=1 RRL_BL_MODEL=0)
 endif()
 spv(osr_pack ${RT_SH}/osr_pack.comp)
+# OSR_OPTION_HISTORY_TEX (RX 9000 only): the fast history filter's (_b0) feat / post with the history in textures read
+# through a hardware linear sampler; _tv reads the game's inputs through views, _tbv from the copies
+if(NOT FRAG_DEF AND NOT OSR_LDS_COPY)
+    foreach(m "_tv;VIN=1" "_tbv;")
+        list(GET m 0 msfx)
+        list(GET m 1 mvin)
+        spv(rrl_feat_f8_b0x${msfx} ${GPU_SH}/rrl_feat.comp VIEWS=1 ${mvin} TEX_HIST=1 RRL_BL_MODEL=0 FAST=1 FEAT_E8=1 RRL_FP8=1)
+        foreach(l "" _ldr)
+            set(ld)
+            if(l)
+                set(ld RRL_LDR=1)
+            endif()
+            spv(rrl_feat${l}_b0${msfx} ${GPU_SH}/rrl_feat.comp ${ld} VIEWS=1 ${mvin} TEX_HIST=1 RRL_BL_MODEL=0)
+            spv(rrl_feat${l}_b0x${msfx} ${GPU_SH}/rrl_feat.comp ${ld} VIEWS=1 ${mvin} TEX_HIST=1 RRL_BL_MODEL=0 FAST=1)
+            foreach(t 3 4)
+                spv(rrl_post${t}${l}_b0${msfx} ${GPU_SH}/rrl_post.comp TAPS=${t} ${ld} VIEWS=1 ${mvin} TEX_HIST=1 RRL_BL_MODEL=0)
+                spv(rrl_post${t}${l}_b0x${msfx} ${GPU_SH}/rrl_post.comp TAPS=${t} ${ld} VIEWS=1 ${mvin} TEX_HIST=1 RRL_BL_MODEL=0 FAST=1)
+            endforeach()
+        endforeach()
+    endforeach()
+endif()
 if(FRAG_DEF)
     # L/M fast profile ("xf", OSR_RRL_FAST=1): the *f8t*xf* kernels with the E4M3 values held as f16 (RRL_H8, "h8" for "f8"),
     # one window per wave (no NW=2: RDNA3's A / B fragments take twice the registers of RDNA4's f16 ones)
@@ -296,12 +345,25 @@ if(FRAG_DEF)
         list(GET kn 1 no)
         spv(rrl_fc3_${f}h8x ${GPU_SH}/rrl_fc.comp FC=3 KIN=${ki} NOUT=${no} RRL_H8=1 FAST=1 FX_PS=2)
     endforeach()
-    # marker read by the runtime: kernels for RDNA3's layout (or none)
+    # marker read by the runtime: kernels for RDNA3's layout, or RDNA2's (L / M: the fast profile only)
     file(MAKE_DIRECTORY ${SPV_DIR})
-    file(WRITE ${SPV_DIR}/rdna3.txt "kernels built for RDNA3 (RX 7000) and RDNA 3.5
+    if(OSR_RDNA2)
+        file(WRITE ${SPV_DIR}/rdna2.txt "kernels built for RDNA2 (RX 6000)
 ")
+    else()
+        file(WRITE ${SPV_DIR}/rdna3.txt "kernels built for RDNA3 (RX 7000) and RDNA 3.5
+")
+    endif()
+    if(OSR_LDS_COPY)   # layout-free: the runtime takes it on RDNA4 too
+        file(WRITE ${SPV_DIR}/lds.txt "layout-free test kernels
+")
+    endif()
 endif()
 add_custom_target(rt_shaders ALL DEPENDS ${SPVS})
+# no kernel may mix saturating and plain FP8 conversions: LLPC misplaces the MODE.FP16_OVFL writes of such a kernel
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+add_custom_command(TARGET rt_shaders POST_BUILD
+    COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/../tools/fp8_mix_check.py ${SPV_DIR} VERBATIM)
 # ACO machine code for chosen kernels (RX 9000 set only; src/aco_pal.hpp): the list aco/aco.txt beside the kernels, and with
 # OSR_ACO_TOOLS = the aco-tools folder (Mesa's RADV built with its capture patch) the records made from this build's SPIR-V
 if(NOT FRAG_DEF AND NOT OSR_LDS_COPY)
@@ -326,7 +388,7 @@ add_custom_command(OUTPUT ${NOP_INC}
     DEPENDS shaders/nop.hlsl cmake/bin2inc.cmake VERBATIM)
 add_custom_target(rt_nop DEPENDS ${NOP_INC})
 
-add_library(OpenSrRuntime SHARED src/runtime.cpp src/model_k.cpp src/model_rrl.cpp src/d3d12.cpp src/vkc.cpp src/weights.cpp src/weights_rrl.cpp src/dll_find.cpp)
+add_library(OpenSrRuntime SHARED src/runtime.cpp src/model_k.cpp src/model_rrl.cpp src/d3d12.cpp src/vkc.cpp src/vkexec.cpp src/split.cpp src/weights.cpp src/weights_rrl.cpp src/dll_find.cpp)
 target_include_directories(OpenSrRuntime PUBLIC include PRIVATE src ${CMAKE_BINARY_DIR}/gen)
 target_link_libraries(OpenSrRuntime PRIVATE Vulkan::Vulkan d3d12 dxgi shell32 ole32 bcrypt)
 set_target_properties(OpenSrRuntime PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${STAGE} RUNTIME_OUTPUT_DIRECTORY_RELEASE ${STAGE})

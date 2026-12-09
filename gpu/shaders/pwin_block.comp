@@ -46,13 +46,14 @@ layout(local_size_x = 128 * SPLIT) in;
 #define RM gl_CooperativeMatrixLayoutRowMajor
 #define CM gl_CooperativeMatrixLayoutColumnMajor
 #define FRAG_NSUB (4 * SPLIT)
+#define FRAG_R2LDS 1   // RX 6000 set: the A rows of the products through LDS
 #if MODE == 2
 #define FRAG_IX 1
 #endif
 #include "osr_frag.glsl"
 
 layout(push_constant) uniform PC {
-    uint64_t in_, skip, out_, wb;
+    OSR_PC0 uint64_t in_; uint64_t skip, out_, wb;
     int w, h, sx, sy;
     int o_qkv, o_wo, o_w1, o_w2;      // f16 matrices, byte offsets into wb
     int o_tab, o_bo, o_b1, o_b2;      // tab: f32 (softcap) or f16 (LIN); biases f32
@@ -244,7 +245,7 @@ void main() {
         Fa UB = Fa(p.wb + p.o_bf);
         for (int n0 = 16 * int(g); n0 < 4 * C; n0 += 16 * NSG) {
             float ub = UB.v[n0 + int(lane & 15u)];          // n = n0 + (e & 15) = n0 + (lane & 15) in every pass of e
-            MC r = MC(0.0);
+            MC r = CF(0.0);
             [[unroll]] for (int k = 0; k < CIN; k += 16) {
                 MA a;
                 MB b;
@@ -399,7 +400,7 @@ void main() {
 #else
         MH t;
         coopMatLoad(t, an, AN(16 * int(s), 16 * j), ANS, RM);
-        acc[jj] = MC(t) + b;
+        acc[jj] = MADD(CF(t), b);
 #endif
     }
     barrier();
@@ -452,7 +453,7 @@ void main() {
         const int hh = 2 * hp + int(half_), hb = int(half_);
         MB qb[2];
         [[unroll]] for (int nt = 0; nt < 2; ++nt) {
-            MC rq = MC(0.0), rk = MC(0.0), rv = MC(0.0);
+            MC rq = CF(0.0), rk = CF(0.0), rv = CF(0.0);
 #ifndef XREG
             MB xbk[NT];
             [[unroll]] for (int k = 0; k < NT; ++k) coopMatLoad(xbk[k], an, AN(16 * int(s), 16 * k), ANS, CM);
@@ -487,25 +488,25 @@ void main() {
             }
 #endif
 #if OSR_FRAG
-            CPB(qb[nt], MH(rq))
+            CPB(qb[nt], HF(rq))
 #else
             for (int i = 0; i < rq.length(); ++i) qb[nt][i] = float16_t(rq[i]);     // Q^T rounded: B operand
 #endif
-            coopMatStore(MH(rk), KBUF, hb * 2048 + T32(s, nt), TS, CM);
-            coopMatStore(MH(rv), sf, hb * 1024 + (2 * int(s) + nt) * 128, 8, RM);
+            coopMatStore(HF(rk), KBUF, hb * 2048 + T32(s, nt), TS, CM);
+            coopMatStore(HF(rv), sf, hb * 1024 + (2 * int(s) + nt) * 128, 8, RM);
         }
         barrier();
         MC tw[4];
         [[unroll]] for (int t = 0; t < 4; ++t)   // the table transposed: S^T tile (keys 16 t.., queries 16 s..)
             coopMatLoad(tw[t], Fa(p.wb + p.o_tab).v, (hh * 64 + 16 * int(s)) * 64 + 16 * t, 64, CM);
         [[unroll]] for (int t = 0; t < 4; ++t) {
-            MC r = MC(0.0);
+            MC r = CF(0.0);
             [[unroll]] for (int k = 0; k < 2; ++k) {
                 MA a;
                 coopMatLoad(a, KBUF, hb * 2048 + T32(t, k), TS, RM);
                 r = coopMatMulAdd(a, qb[k], r);
             }
-            r = r + tw[t];
+            r = MADD(r, tw[t]);
             const float C3 = float(uint16BitsToFloat16(uint16_t(0x91D5))), D = float(uint16BitsToFloat16(uint16_t(0xC50D)));
             for (int i = 0; i < r.length(); ++i) {
                 float z = clamp(r[i], -CAP, CAP);
@@ -563,13 +564,13 @@ void main() {
                 [[unroll]] for (int k = 0; k < 2; ++k)
                     coopMatLoad(wo_[jj][h2][k], W.v, p.o_wo / 2 + (16 * (jj * SPLIT + int(half_))) * X + 32 * (2 * hp + h2) + 16 * k, X, CM);
         [[unroll]] for (int nt = 0; nt < 2; ++nt) {
-            MC o = MC(0.0);
+            MC o = CF(0.0);
             [[unroll]] for (int k = 0; k < 4; ++k) {
                 MA a;
                 coopMatLoad(a, sf, hb * 1024 + (2 * k + nt) * 128, 8, RM);
                 o = coopMatMulAdd(a, pb[k], o);
             }
-            coopMatStore(MH(o), sf, 2048 + hb * 1024 + (2 * int(s) + nt) * 128, 8, CM);
+            coopMatStore(HF(o), sf, 2048 + hb * 1024 + (2 * int(s) + nt) * 128, 8, CM);
         }
         barrier();
         // the next pair's K / V^T stores come after its first barrier, past every wave's reads here
@@ -607,7 +608,7 @@ void main() {
         [[unroll]] for (int pr = P0; pr < 3; ++pr) {
 #endif
             for (int nt = int(half_); nt < 2; nt += SPLIT) {
-                MC r = MC(0.0);
+                MC r = CF(0.0);
                 int row0 = pr * X + 32 * hh + 16 * nt;          // row of Wqkv [3X][C]
                 [[unroll]] for (int k = 0; k < NT; ++k) {
                     MA a;
@@ -633,19 +634,19 @@ void main() {
 #endif
                 }
 #ifdef VCM
-                if (pr == 2) coopMatStore(MH(r), qkv, (2 - P0) * 2048 + VT(s, nt), 16, CM);
+                if (pr == 2) coopMatStore(HF(r), qkv, (2 - P0) * 2048 + VT(s, nt), 16, CM);
                 else
 #endif
 #ifdef TR
-                coopMatStore(MH(r), qkv, (pr - P0) * 2048 + T32(s, nt), TS, CM);
+                coopMatStore(HF(r), qkv, (pr - P0) * 2048 + T32(s, nt), TS, CM);
 #else
-                coopMatStore(MH(r), qkv, (pr - P0) * 2048 + T32(s, nt), TS, RM);
+                coopMatStore(HF(r), qkv, (pr - P0) * 2048 + T32(s, nt), TS, RM);
 #endif
 #ifdef HILO_A
                 {
-                    MH hi = MH(r);
-                    MC lo = r - MC(hi);
-                    coopMatStore(MH(lo), qkvl, (16 * s) * 32 + 16 * nt, 32, RM);
+                    MH hi = HF(r);
+                    MC lo = MSUB(r, CF(hi));
+                    coopMatStore(HF(lo), qkvl, (16 * s) * 32 + 16 * nt, 32, RM);
                 }
 #endif
             }
@@ -657,7 +658,7 @@ void main() {
 #endif
         // O = P V with P [64][64] f16 from the table
         for (int nt = int(half_); nt < 2; nt += SPLIT) {
-            MC r = MC(0.0);
+            MC r = CF(0.0);
             [[unroll]] for (int k = 0; k < 4; ++k) {
                 MA a;
                 MB b;
@@ -678,15 +679,15 @@ void main() {
 #endif
             }
 #ifdef LDSLIN
-            coopMatStore(MH(r), sf, OHT(s, nt), OHS, OL);
+            coopMatStore(HF(r), sf, OHT(s, nt), OHS, OL);
 #else
-            coopMatStore(MH(r), oh, T32(s, nt), TS, OL);
+            coopMatStore(HF(r), oh, T32(s, nt), TS, OL);
 #endif
 #ifdef HILO_A
             {
-                MH hi = MH(r);
-                MC lo = r - MC(hi);
-                coopMatStore(MH(lo), ohl, (16 * s) * 32 + 16 * nt, 32, RM);
+                MH hi = HF(r);
+                MC lo = MSUB(r, CF(hi));
+                coopMatStore(HF(lo), ohl, (16 * s) * 32 + 16 * nt, 32, RM);
             }
 #endif
         }
@@ -694,7 +695,7 @@ void main() {
         // S = Q K^T (log2 units: Q pre-scaled), + table, soft-capped weights, normalised
         [[unroll]] for (int t4 = 0; t4 < 4 / SPLIT; ++t4) {     // constant trip count: the tiles interleave
             int nt = t4 * SPLIT + int(half_);
-            MC r = MC(0.0);
+            MC r = CF(0.0);
             [[unroll]] for (int k = 0; k < 2; ++k) {
                 MA a;
                 MB b;
@@ -710,7 +711,7 @@ void main() {
             MC tb;
             coopMatLoad(tb, Fa(p.wb + p.o_tab).v, (hh * 64 + 16 * int(s)) * 64 + 16 * nt, 64, RM);
 #endif
-            r = r + tb;
+            r = MADD(r, tb);
             {   // A3-03: the soft-capped weight of every score right here, all 32 lanes (the same f32 expression the
                 // softmax computed per element; the softmax below only sums and normalises)
                 const float C3 = float(uint16BitsToFloat16(uint16_t(0x91D5))), D = float(uint16BitsToFloat16(uint16_t(0xC50D)));
@@ -750,7 +751,7 @@ void main() {
             // V of this head, the subgroup's 16 tokens x 16 channels (nt = half), into its own score rows (only this
             // subgroup read them, above, in this wave's order); f16, column-major
             {
-                MC rv = MC(0.0);
+                MC rv = CF(0.0);
                 int row0 = 2 * X + 32 * hh + 16 * int(half_);
 #ifdef XREG
                 // V^T = Wv xn^T (the same product transposed), stored row-major: the same place as V column-major
@@ -759,7 +760,7 @@ void main() {
                     coopMatLoad(a, W.v, p.o_qkv / 2 + row0 * C + 16 * k, C, RM);
                     rv = coopMatMulAdd(a, xb_[k], rv);
                 }
-                coopMatStore(MH(rv), sf, VO(s, half_), 8, RM);
+                coopMatStore(HF(rv), sf, VO(s, half_), 8, RM);
 #else
                 [[unroll]] for (int k = 0; k < NT; ++k) {
                     MA a;
@@ -768,14 +769,14 @@ void main() {
                     coopMatLoad(b, W.v, p.o_qkv / 2 + row0 * C + 16 * k, C, CM);
                     rv = coopMatMulAdd(a, b, rv);
                 }
-                coopMatStore(MH(rv), sf, VO(s, half_), 8, CM);
+                coopMatStore(HF(rv), sf, VO(s, half_), 8, CM);
 #endif
             }
 #endif
         }
         SYNC();
         for (int nt = int(half_); nt < 2; nt += SPLIT) {
-            MC r = MC(0.0);
+            MC r = CF(0.0);
             [[unroll]] for (int k = 0; k < 4; ++k) {
                 MA a;
                 MB b;
@@ -800,9 +801,9 @@ void main() {
                 r = coopMatMulAdd(a, b, r);
             }
 #ifdef LDS32
-            coopMatStore(MH(r), sf, VO(s, nt) + 128, 8, OL);
+            coopMatStore(HF(r), sf, VO(s, nt) + 128, 8, OL);
 #else
-            coopMatStore(MH(r), oh, T32(s, nt), TS, OL);
+            coopMatStore(HF(r), oh, T32(s, nt), TS, OL);
 #endif
         }
 #endif
@@ -853,10 +854,10 @@ void main() {
     // same order (chunks, then k), same roundings as the chunk loop below; no hidden buffer, no barrier per chunk.
     [[unroll]] for (int jj = 0; jj < NTS; ++jj) {
         int j = jj * SPLIT + int(half_);
-        coopMatStore(MH(acc[jj]), an, AN(16 * int(s), 16 * j), ANS, RM);
+        coopMatStore(HF(acc[jj]), an, AN(16 * int(s), 16 * j), ANS, RM);
         MC b;
         coopMatLoad(b, Fa(p.wb + p.o_b2).v, 16 * j, 0, RM);
-        acc[jj] += b;
+        MADDTO(acc[jj], b);
         coopMatStore(acc[jj], sf, (16 * int(s)) * C + 16 * j, C, RM);
     }
     barrier();
@@ -874,7 +875,7 @@ void main() {
         for (int n0 = 0; n0 < 4 * C; n0 += 32) {
             MB hb[2];
             [[unroll]] for (int nt = 0; nt < 2; ++nt) {
-                MC r = MC(0.0);
+                MC r = CF(0.0);
                 [[unroll]] for (int k = 0; k < NT; ++k) {
                     MA a;
                     coopMatLoad(a, W.v, p.o_w1 / 2 + (n0 + 16 * nt) * C + 16 * k, C, RM);
@@ -882,7 +883,7 @@ void main() {
                 }
                 MC bt;
                 coopMatLoad(bt, Fa(p.wb + p.o_b1).v, n0 + 16 * nt, 0, CM);
-                r = r + bt;
+                r = MADD(r, bt);
 #if OSR_FRAG
                 {
                     MH g_;
@@ -922,17 +923,17 @@ void main() {
     // MLP: A = x1 (f16; g2 is folded into W1), hidden in chunks of 32 neurons, out = x1 + W2 gelu(W1 x1 + b1) + b2
     [[unroll]] for (int jj = 0; jj < NTS; ++jj) {
         int j = jj * SPLIT + int(half_);
-        coopMatStore(MH(acc[jj]), an, AN(16 * int(s), 16 * j), ANS, RM);
+        coopMatStore(HF(acc[jj]), an, AN(16 * int(s), 16 * j), ANS, RM);
 #ifdef HILO_M1
         {
-            MH hi = MH(acc[jj]);
-            MC lo = acc[jj] - MC(hi);
-            coopMatStore(MH(lo), anl, (16 * s) * C + 16 * j, C, RM);
+            MH hi = HF(acc[jj]);
+            MC lo = MSUB(acc[jj], CF(hi));
+            coopMatStore(HF(lo), anl, (16 * s) * C + 16 * j, C, RM);
         }
 #endif
         MC b;
         coopMatLoad(b, Fa(p.wb + p.o_b2).v, 16 * j, 0, RM);
-        acc[jj] += b;
+        MADDTO(acc[jj], b);
     }
     SYNC();
 #ifdef NOFOLD
@@ -994,7 +995,7 @@ void main() {
                 coopMatLoad(w2_[jj][k], W.v, p.o_w2 / 2 + (16 * (jj * SPLIT + int(half_))) * (4 * C) + n0 + 16 * k, 4 * C, CM);
 #endif
         for (int nt = int(half_); nt < 2; nt += SPLIT) {
-            MC r = MC(0.0);
+            MC r = CF(0.0);
             [[unroll]] for (int k = 0; k < NT; ++k) {
                 MA a;
                 MB b;
@@ -1023,9 +1024,9 @@ void main() {
             // same polynomial per element and the same f16 rounding; the element order inside the tile does not matter
             MC bt;
             coopMatLoad(bt, Fa(p.wb + p.o_b1).v, n0 + 16 * nt, 0, OL);     // TR: b1 down the rows of h^T
-            r = r + bt;
+            r = MADD(r, bt);
             for (int i = 0; i < r.length(); ++i) r[i] = gelu_poly(r[i]);
-            PH_ST(MH(r), n0, nt)
+            PH_ST(HF(r), n0, nt)
 #else
             coopMatStore(r, sf, (16 * s) * 32 + 16 * nt, 32, RM);
 #endif
@@ -1089,7 +1090,7 @@ void main() {
         int j = jj * SPLIT + int(half_);
 #ifdef LIN16
         // f16 staging (the same rounding as PK8): 128 floats per wave, row stride 8 floats = 16 halves
-        coopMatStore(MH(acc[jj]), sf, gl_SubgroupID * 128u, 8, RM);
+        coopMatStore(HF(acc[jj]), sf, gl_SubgroupID * 128u, 8, RM);
         subgroupBarrier();
         {
             int r8 = int(lane >> 1), c8 = int(lane & 1u);
@@ -1167,7 +1168,7 @@ void main() {
         // A4-04: transposed, out^T = Wm A^T (same products and order, same bits): lane l holds outputs
         // n0 + 8 (l >> 4) .. + 7 of group m = l & 15, one 16-byte store with no f32 staging
         for (int n0 = 16 * int(g); n0 < NOUT; n0 += 16 * NSG) {
-            MC r = MC(0.0);
+            MC r = CF(0.0);
             [[unroll]] for (int k = 0; k < 4 * C; k += 16) {
                 MA a;
                 MB b;
@@ -1190,7 +1191,7 @@ void main() {
         if (false)
 #endif
         for (int n0 = 16 * int(g); n0 < NOUT; n0 += 16 * NSG) {
-            MC r = MC(0.0);
+            MC r = CF(0.0);
             [[unroll]] for (int k = 0; k < 4 * C; k += 16) {
                 MA a;
                 MB b;
@@ -1228,7 +1229,7 @@ void main() {
         Ha PD = Ha(p.out2);
         for (int jb = int(g); jb < 12; jb += NSG) {
             int tb = jb / 3, n0 = 16 * (jb % 3);
-            MC r = MC(0.0);
+            MC r = CF(0.0);
             [[unroll]] for (int k = 0; k < C; k += 16) {
                 MA a;
                 MB b;

@@ -19,7 +19,7 @@ layout(local_size_x = 32 * SG) in;
 #define MC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
 
 layout(push_constant) uniform PC {
-    uint64_t in_, w, b, out_;
+    OSR_PC0 uint64_t in_; uint64_t w, b, out_;
     int gw, gh, in_w, in_cs;
     int n_out, out_cs, pad0, pad1;
 } p;

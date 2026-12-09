@@ -10,7 +10,7 @@
 layout(local_size_x = 256) in;
 
 layout(push_constant) uniform PC {
-    uint64_t in_, w, b, gain, res, out_;
+    OSR_PC0 uint64_t in_; uint64_t w, b, gain, res, out_;
     int K, N, gw, gh;
     int in_w, ox, oy, in_cs;
     int out_w, out_cs, res_cs, flags;   // flags: 1 rms, 2 gelu, 4 relu, 8 in_mode s2d, 16 out_mode d2s

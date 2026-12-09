@@ -4,7 +4,7 @@
 #extension GL_GOOGLE_include_directive : require
 #include "osr_common.glsl"
 layout(local_size_x = 256) in;
-layout(push_constant) uniform PC { uint64_t src, dst; int n, mode; } p;
+layout(push_constant) uniform PC { OSR_PC0 uint64_t src; uint64_t dst; int n, mode; } p;
 void main() {
     int i = int(gl_GlobalInvocationID.x);
     if (i >= p.n) return;

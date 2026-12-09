@@ -19,16 +19,181 @@
 // OSR_LDS_COPY: all of it through a 16x16 tile per subgroup in shared memory of its own (FRAG_NSUB subgroups; none with
 // FRAG_NO_SCRATCH), on any layout: the correctness reference of OSR_GFX11, runs on RDNA4 too. Every macro exchanges values
 // across lanes: call it where the whole subgroup runs. MA / MB / MC / MH / RM / CM are the kernel's.
+// OSR_RDNA2 (RX 6000, no matrix instructions): no cooperative matrices at all. A fragment is a per-lane array in RDNA4's
+// layout (accumulator and B: element i = row 8 h + i, column l % 16; A: element i = row l % 16, column 8 h + i, held as
+// 4 f16 pairs along k), so every copy below is the identity. coopMatLoad / coopMatStore / coopMatMulAdd become the
+// macros and functions here; the products are f16 pairs summed in f32 (v_dot2_f32_f16), the A rows a lane needs come
+// from the lanes holding them by shuffles. Kernels build matrices with CF(x) / HF(x) (MC(x) / MH(x) elsewhere) and add
+// them with MADD / MSUB / MADDTO.
+#if (defined(OSR_GFX11) || defined(OSR_LDS_COPY)) && defined(OSR_RDNA2)
+#error "OSR_RDNA2 goes alone"
+#endif
 #if defined(OSR_GFX11) && defined(OSR_LDS_COPY)
 #error "OSR_GFX11 or OSR_LDS_COPY, not both"
 #endif
-#if defined(OSR_GFX11) || defined(OSR_LDS_COPY)
+#if defined(OSR_GFX11) || defined(OSR_LDS_COPY) || defined(OSR_RDNA2)
 #define OSR_FRAG 1
 #else
 #define OSR_FRAG 0
 #endif
 
-#if OSR_FRAG && defined(FRAG_IX)
+#ifdef OSR_RDNA2
+#undef MA
+#undef MB
+#undef MC
+#undef MH
+#undef RM
+#undef CM
+#define MA f16vec2[4]
+#define MB float16_t[8]
+#define MC float[8]
+#define MH float16_t[8]
+#define RM 0
+#define CM 1
+#define FL_ (gl_SubgroupInvocationID & 15u)
+#define FH_ (gl_SubgroupInvocationID >> 4)
+float[8] CF(float x) { return float[8](x, x, x, x, x, x, x, x); }
+float[8] CF(float16_t m[8]) { float r[8]; [[unroll]] for (int i = 0; i < 8; ++i) r[i] = float(m[i]); return r; }
+float[8] CF(float m[8]) { return m; }
+float16_t[8] HF(float m[8]) { float16_t r[8]; [[unroll]] for (int i = 0; i < 8; ++i) r[i] = float16_t(m[i]); return r; }
+float16_t[8] HF(float16_t m[8]) { return m; }
+float[8] MADD(float a[8], float b[8]) { [[unroll]] for (int i = 0; i < 8; ++i) a[i] += b[i]; return a; }
+float[8] MSUB(float a[8], float b[8]) { [[unroll]] for (int i = 0; i < 8; ++i) a[i] -= b[i]; return a; }
+// element i of a fragment: its (row, column), a value of its type, read and write
+ivec2 osr_rc(f16vec2 m[4], int i) { return ivec2(FL_, 8u * FH_ + uint(i)); }
+ivec2 osr_rc(float16_t m[8], int i) { return ivec2(8u * FH_ + uint(i), FL_); }
+ivec2 osr_rc(float m[8], int i) { return ivec2(8u * FH_ + uint(i), FL_); }
+float16_t osr_e(f16vec2 m[4], int i) { return m[i >> 1][i & 1]; }
+float16_t osr_e(float16_t m[8], int i) { return m[i]; }
+float osr_e(float m[8], int i) { return m[i]; }
+void osr_set(inout f16vec2 m[4], int i, float16_t v) { m[i >> 1][i & 1] = v; }
+void osr_set(inout float16_t m[8], int i, float16_t v) { m[i] = v; }
+void osr_set(inout float m[8], int i, float v) { m[i] = v; }
+// fragment elements per element of the array (an f16 fragment in a float array: 2, read as halves of each word)
+uint osr_ratio(float16_t t, float16_t w) { return 1u; }
+uint osr_ratio(float16_t t, float w) { return 2u; }
+uint osr_ratio(float t, float w) { return 1u; }
+uint osr_ratio(float16_t t, uint w) { return 2u; }   // f16 pairs in a uint array (rrl_fc.comp RRL_H8)
+float16_t osr_get(float16_t t, float16_t w, uint p) { return w; }
+float16_t osr_get(float16_t t, float w, uint p) { return unpackFloat2x16(floatBitsToUint(w))[p]; }
+float osr_get(float t, float w, uint p) { return w; }
+float16_t osr_get(float16_t t, uint w, uint p) { return unpackFloat2x16(w)[p]; }
+float osr_w32(float w, uint bits) { return uintBitsToFloat(bits); }
+float16_t osr_w32(float16_t w, uint bits) { return float16_t(0.0); }   // never stored (ratio 1)
+uint osr_w32(uint w, uint bits) { return bits; }
+// pairs of an f16 fragment's elements adjacent in memory: along its own elements (in the lane) or across lanes l, l ^ 1
+bool osr_inlane(f16vec2 m[4], int lay) { return lay == RM; }
+bool osr_inlane(float16_t m[8], int lay) { return lay == CM; }
+bool osr_inlane(float m[8], int lay) { return lay == CM; }
+#define OSR_EIX(m, i, off, st, lay, R) ((lay) == RM ? (uint(off) + uint(osr_rc(m, i).x) * uint(st)) * (R) + uint(osr_rc(m, i).y) \
+                                                    : (uint(off) + uint(osr_rc(m, i).y) * uint(st)) * (R) + uint(osr_rc(m, i).x))
+#define coopMatLoad(m, buf, off, st, lay) do { subgroupMemoryBarrier(); const uint R_ = osr_ratio(osr_e(m, 0), buf[0]); \
+        [[unroll]] for (int i_ = 0; i_ < 8; ++i_) { const uint e_ = OSR_EIX(m, i_, off, st, lay, R_); \
+            osr_set(m, i_, osr_get(osr_e(m, 0), buf[e_ / R_], e_ % R_)); } } while (false)
+// ratio 2: a lane writes whole words, two elements each (its own pairs, or 4 pairs made with its neighbour's values)
+#define coopMatStore(m, buf, off, st, lay) do { const uint R_ = osr_ratio(osr_e(m, 0), buf[0]); \
+        if (R_ == 1u) { [[unroll]] for (int i_ = 0; i_ < 8; ++i_) buf[OSR_EIX(m, i_, off, st, lay, 1u)] = osr_e(m, i_); } \
+        else if (osr_inlane(m, lay)) { [[unroll]] for (int i_ = 0; i_ < 8; i_ += 2) \
+            buf[OSR_EIX(m, i_, off, st, lay, 2u) / 2u] = osr_w32(buf[0], packFloat2x16(f16vec2(osr_e(m, i_), osr_e(m, i_ + 1)))); } \
+        else { const bool od_ = (gl_SubgroupInvocationID & 1u) != 0u; [[unroll]] for (int i_ = 0; i_ < 4; ++i_) { \
+            float16_t o_ = float16_t(subgroupShuffleXor(float(od_ ? osr_e(m, i_) : osr_e(m, i_ + 4)), 1u)); \
+            float16_t s_ = float16_t(od_ ? osr_e(m, i_ + 4) : osr_e(m, i_)); \
+            const uint w_ = (od_ ? OSR_EIX(m, i_ + 4, off, st, lay, 2u) : OSR_EIX(m, i_, off, st, lay, 2u)) / 2u; \
+            buf[w_] = osr_w32(buf[0], packFloat2x16(od_ ? f16vec2(o_, s_) : f16vec2(s_, o_))); } } \
+        subgroupMemoryBarrier(); } while (false)
+// D = A B + C: lane l makes rows 8 h .. 8 h + 7 of column l % 16 from its B column (its own 8 k, the other 8 from lane
+// l ^ 16) and the A rows, row r from lanes r (k 0..7) and r + 16 (k 8..15); FRAG_R2LDS (with FRAG_NSUB): through LDS
+#if defined(FRAG_R2LDS) && !defined(OSR_R2_SHUF)
+shared uvec4 osr_as[32 * FRAG_NSUB];
+#endif
+float osr_dot8(uint a0[4], f16vec2 b[4], float acc) {
+    [[unroll]] for (int q = 0; q < 4; ++q) {
+        f16vec2 x = unpackFloat2x16(a0[q]);
+        acc = fma(float(x.x), float(b[q].x), fma(float(x.y), float(b[q].y), acc));
+    }
+    return acc;
+}
+float[8] osr_mma(f16vec2 a[4], float16_t b[8], float c[8]) {
+    uint ap[4], bo[4], bx[4];
+    [[unroll]] for (int q = 0; q < 4; ++q) {
+        ap[q] = packFloat2x16(a[q]);
+        bo[q] = packFloat2x16(f16vec2(b[2 * q], b[2 * q + 1]));
+        bx[q] = subgroupShuffleXor(bo[q], 16u);
+    }
+    const bool hi = FH_ != 0u;
+    f16vec2 k0[4], k1[4];
+    [[unroll]] for (int q = 0; q < 4; ++q) k0[q] = unpackFloat2x16(hi ? bx[q] : bo[q]), k1[q] = unpackFloat2x16(hi ? bo[q] : bx[q]);
+#if defined(FRAG_R2LDS) && !defined(OSR_R2_SHUF)
+    // layer B: the A rows through 512 bytes of LDS per subgroup (one 16-byte store, 16 16-byte reads the 16 lanes of a
+    // half share) instead of 64 shuffles; the same products in the same order
+    const uint sb = 32u * gl_SubgroupID;
+    subgroupMemoryBarrierShared();
+    osr_as[sb + gl_SubgroupInvocationID] = uvec4(ap[0], ap[1], ap[2], ap[3]);
+    subgroupMemoryBarrierShared();
+    [[unroll]] for (int j = 0; j < 8; ++j) {
+        const uint r = 8u * FH_ + uint(j);
+        const uvec4 l4 = osr_as[sb + r], u4 = osr_as[sb + r + 16u];
+        c[j] = osr_dot8(uint[4](u4.x, u4.y, u4.z, u4.w), k1, osr_dot8(uint[4](l4.x, l4.y, l4.z, l4.w), k0, c[j]));
+    }
+#else
+    [[unroll]] for (int j = 0; j < 8; ++j) {
+        const uint r = 8u * FH_ + uint(j);
+        uint lo[4], up[4];
+        [[unroll]] for (int q = 0; q < 4; ++q) lo[q] = subgroupShuffle(ap[q], r), up[q] = subgroupShuffle(ap[q], r + 16u);
+        c[j] = osr_dot8(up, k1, osr_dot8(lo, k0, c[j]));
+    }
+#endif
+    return c;
+}
+#if defined(FRAG_R2LDS) && !defined(OSR_R2_SHUF)
+// two products with the same A (c0 += A b0, c1 += A b1): each A row read from LDS once for both; the same sums per
+// element as two osr_mma calls
+#define OSR_MMA2 1
+void osr_kk(float16_t b[8], out f16vec2 k0[4], out f16vec2 k1[4]) {
+    uint bo[4], bx[4];
+    [[unroll]] for (int q = 0; q < 4; ++q) bo[q] = packFloat2x16(f16vec2(b[2 * q], b[2 * q + 1])), bx[q] = subgroupShuffleXor(bo[q], 16u);
+    const bool hi = FH_ != 0u;
+    [[unroll]] for (int q = 0; q < 4; ++q) k0[q] = unpackFloat2x16(hi ? bx[q] : bo[q]), k1[q] = unpackFloat2x16(hi ? bo[q] : bx[q]);
+}
+void osr_mma2(f16vec2 a[4], float16_t b0[8], float16_t b1[8], inout float c0[8], inout float c1[8]) {
+    f16vec2 k0[4], k1[4], m0[4], m1[4];
+    osr_kk(b0, k0, k1);
+    osr_kk(b1, m0, m1);
+    const uint sb = 32u * gl_SubgroupID;
+    subgroupMemoryBarrierShared();
+    osr_as[sb + gl_SubgroupInvocationID] = uvec4(packFloat2x16(a[0]), packFloat2x16(a[1]), packFloat2x16(a[2]), packFloat2x16(a[3]));
+    subgroupMemoryBarrierShared();
+    [[unroll]] for (int j = 0; j < 8; ++j) {
+        const uint r = 8u * FH_ + uint(j);
+        const uvec4 l4 = osr_as[sb + r], u4 = osr_as[sb + r + 16u];
+        const uint lo[4] = uint[4](l4.x, l4.y, l4.z, l4.w), up[4] = uint[4](u4.x, u4.y, u4.z, u4.w);
+        c0[j] = osr_dot8(up, k1, osr_dot8(lo, k0, c0[j]));
+        c1[j] = osr_dot8(up, m1, osr_dot8(lo, m0, c1[j]));
+    }
+}
+#define MMA2(a, b0, b1, c0, c1) osr_mma2(a, b0, b1, c0, c1);
+#endif
+float16_t[8] osr_mma(f16vec2 a[4], float16_t b[8], float16_t c[8]) { return HF(osr_mma(a, b, CF(c))); }
+#define coopMatMulAdd(a, b, c) osr_mma(a, b, c)
+#define MADDTO(a, b) a = MADD(a, b)
+#define CPB(b, h) { b = h; }
+#define CPA(a, h) { MH h_ = h; [[unroll]] for (int q_ = 0; q_ < 4; ++q_) a[q_] = f16vec2(h_[2 * q_], h_[2 * q_ + 1]); }
+#define BTOA(a, b) CPA(a, b)
+#define ROWS8(t, m) float16_t t[8] = m;
+#define ROWS8F(t, m) float t[8] = m;
+#define PUTB(b, t) { b = t; }
+#define PUTCF(m, t) { m = t; }
+#define FRAG_IX_FILL(tid, n)
+#define FRAG_IDX(ix) float ix[8]; [[unroll]] for (int i_ = 0; i_ < 8; ++i_) ix[i_] = float(16u * (8u * FH_ + uint(i_)) + FL_);
+#else
+#define CF(x) MC(x)
+#define HF(x) MH(x)
+#define MADD(a, b) a + b
+#define MSUB(a, b) a - b
+#define MADDTO(a, b) a += b
+#endif
+
+#if OSR_FRAG && defined(FRAG_IX) && !defined(OSR_RDNA2)
 shared float osr_ix[256];
 #define FRAG_IX_FILL(tid, n) for (uint i_ = (tid); i_ < 256u; i_ += (n)) osr_ix[i_] = float(i_);
 #define FRAG_IDX(ix) MC ix; coopMatLoad(ix, osr_ix, 0u, 16u, RM);

@@ -38,7 +38,7 @@ layout(local_size_x = 32 * NW) in;
 #include "osr_frag.glsl"
 
 layout(push_constant) uniform PC {
-    uint64_t in_, skip, out_, wb;
+    OSR_PC0 uint64_t in_; uint64_t skip, out_, wb;
     int w, h, sx, sy;
     int o_qkv, o_wo, o_w1, o_w2;
     int o_tab, o_bo, o_b1, o_b2;
@@ -97,7 +97,7 @@ void main() {
         Fa UB = Fa(p.wb + p.o_bf);
         for (int n0 = 16 * int(wv); n0 < 4 * C; n0 += 16 * NW) {
             float ub = UB.v[n0 + int(lane & 15u)];
-            MC r = MC(0.0);
+            MC r = CF(0.0);
 #ifndef NOUPPF
             // B05: the up weight tiles of this pass loaded together before the products (the compiler otherwise
             // waits for each load right before its product); subgroupBarrier keeps them there. Same products, order
@@ -180,7 +180,7 @@ void main() {
     for (int t = int(wv); t < 24; t += NW) {
         int pr = t >> 3, bk = (t & 7) >> 1, nt = t & 1;
         int row0 = pr * X + 32 * hh + 16 * nt;
-        MC r = MC(0.0);
+        MC r = CF(0.0);
         if (pr < 2) {
             [[unroll]] for (int k = 0; k < NT; ++k) {
                 MA a;
@@ -189,8 +189,8 @@ void main() {
                 coopMatLoad(b, an, AN(16 * bk, 16 * k), 16, CM);
                 r = coopMatMulAdd(a, b, r);
             }
-            if (pr == 0) coopMatStore(MH(r), qs, T32(bk, nt), 16, CM);
-            else coopMatStore(MH(r), ks, T32(bk, nt), 16, CM);
+            if (pr == 0) coopMatStore(HF(r), qs, T32(bk, nt), 16, CM);
+            else coopMatStore(HF(r), ks, T32(bk, nt), 16, CM);
         } else {
             [[unroll]] for (int k = 0; k < NT; ++k) {
                 MA a;
@@ -199,7 +199,7 @@ void main() {
                 coopMatLoad(b, W.v, p.o_qkv / 2 + row0 * C + 16 * k, C, CM);
                 r = coopMatMulAdd(a, b, r);
             }
-            coopMatStore(MH(r), vs, VT(bk, nt), 16, CM);
+            coopMatStore(HF(r), vs, VT(bk, nt), 16, CM);
         }
     }
     barrier();
@@ -214,13 +214,13 @@ void main() {
         [[unroll]] for (int t = 0; t < 4; ++t)
             coopMatLoad(tw[t], Fa(p.wb + p.o_tab).v, (hh * 64 + 16 * tb) * 64 + 16 * t, 64, CM);
         [[unroll]] for (int t = 0; t < 4; ++t) {
-            MC r = MC(0.0);
+            MC r = CF(0.0);
             [[unroll]] for (int k = 0; k < 2; ++k) {
                 MA a;
                 coopMatLoad(a, ks, T32(t, k), 16, RM);
                 r = coopMatMulAdd(a, qb[k], r);
             }
-            r = r + tw[t];
+            r = MADD(r, tw[t]);
             const float C3 = float(uint16BitsToFloat16(uint16_t(0x91D5))), D = float(uint16BitsToFloat16(uint16_t(0xC50D)));
             for (int i = 0; i < r.length(); ++i) {
                 float z = clamp(r[i], -CAP, CAP);
@@ -271,20 +271,20 @@ void main() {
 #endif
         uint win = gl_WorkGroupID.y * uint((p.w + p.sx + 7) / 8) + gl_WorkGroupID.x;
         [[unroll]] for (int nt = 0; nt < 2; ++nt) {
-            MC o = MC(0.0);
+            MC o = CF(0.0);
             [[unroll]] for (int k = 0; k < 4; ++k) {
                 MA a;
                 coopMatLoad(a, vs, VT(k, nt), 16, RM);
                 o = coopMatMulAdd(a, pb[k], o);
             }
-            coopMatStore(MH(o), Ha(p.obuf).v, ((win * uint(H) + uint(hh)) * 4u + uint(tb)) * 512u + uint(256 * nt), 16, CM);
+            coopMatStore(HF(o), Ha(p.obuf).v, ((win * uint(H) + uint(hh)) * 4u + uint(tb)) * 512u + uint(256 * nt), 16, CM);
         }
     }
 #else
     // scores: wave = 4 tb + key tile nt
     if (wv < 16u) {
         int tb = int(wv) >> 2, nt = int(wv) & 3;
-        MC r = MC(0.0);
+        MC r = CF(0.0);
         [[unroll]] for (int k = 0; k < 2; ++k) {
             MA a;
             MB b;
@@ -294,7 +294,7 @@ void main() {
         }
         MC tbl;
         coopMatLoad(tbl, Fa(p.wb + p.o_tab).v, (hh * 64 + 16 * tb) * 64 + 16 * nt, 64, RM);
-        r = r + tbl;
+        r = MADD(r, tbl);
         const float C3 = float(uint16BitsToFloat16(uint16_t(0x91D5))), D = float(uint16BitsToFloat16(uint16_t(0xC50D)));
         for (int i = 0; i < r.length(); ++i) {
             float z = clamp(r[i], -CAP, CAP);
@@ -324,7 +324,7 @@ void main() {
     // O^T = V^T P^T: wave = 2 tb + channel tile nt, stored as pwin_tok's oh
     if (wv < 8u) {
         int tb = int(wv) >> 1, nt = int(wv) & 1;
-        MC o = MC(0.0);
+        MC o = CF(0.0);
         [[unroll]] for (int k = 0; k < 4; ++k) {
             MA a;
             MB b;
@@ -333,7 +333,7 @@ void main() {
             o = coopMatMulAdd(a, b, o);
         }
         uint win = gl_WorkGroupID.y * uint((p.w + p.sx + 7) / 8) + gl_WorkGroupID.x;   // gx of the host
-        coopMatStore(MH(o), Ha(p.obuf).v, ((win * uint(H) + uint(hh)) * 4u + uint(tb)) * 512u + uint(256 * nt), 16, CM);
+        coopMatStore(HF(o), Ha(p.obuf).v, ((win * uint(H) + uint(hh)) * 4u + uint(tb)) * 512u + uint(256 * nt), 16, CM);
     }
 #endif
 }

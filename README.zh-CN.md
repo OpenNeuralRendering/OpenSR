@@ -8,7 +8,7 @@ OpenSR 在 AMD Radeon RX 9000 系列显卡（RDNA4）上运行 NVIDIA DLSS Super
 所有 kernel 均为从零编写。它是 OpenNR 项目的超分辨率运行时：游戏请求 DLSS Super Resolution 时，由 OptiScaler 把画面
 交给 OpenSR。RX 7000 系列显卡和 RDNA3 / RDNA 3.5 核显为实验性支持。
 
-**状态：** 0.1.0，2026-11-30 发布。
+**状态：** 0.1.2，2026-12-08 发布。
 
 Copyright (c) 2026 OpenNR。许可证：GPL-3.0-or-later（见[许可证](#许可证)）。
 

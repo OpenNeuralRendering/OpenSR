@@ -30,12 +30,12 @@ struct SharedWeights {
     int refs = 0;
 };
 std::mutex g_sw_m;
-std::map<ID3D12Device*, SharedWeights> g_sw;
+std::map<const void*, SharedWeights> g_sw;   // by D3dGpu::key(): the device the buffers are of
 
 struct ModelK : Model {
     Blob blob;
     Buffer wblob, lut, wbt;   // g_sw's, while shared
-    ID3D12Device* wdev = nullptr;
+    const void* wdev = nullptr;
     uint32_t ow16 = 0, oh16 = 0;
     uint32_t tok_max = 64;   // workgroups in one round of the GPU: pwin_tok.comp up to there (build_network)
     std::map<std::string, std::pair<uint32_t, uint32_t>> sz;   // block size of every layer
@@ -90,14 +90,14 @@ struct ModelK : Model {
         static const std::vector<uint16_t> table = filter_table();   // the same for every context
         {
             std::lock_guard<std::mutex> l(g_sw_m);
-            SharedWeights& s = g_sw[c.gpu->d3d()];
+            SharedWeights& s = g_sw[c.gpu->key()];
             if (!s.refs) {
                 try {
                     s.wblob = c.gpu->create(blob.bytes.size());
                     c.gpu->upload(s.wblob, blob.bytes.data(), blob.bytes.size());
                     s.lut = c.gpu->create(table.size() * 2);
                     c.gpu->upload(s.lut, table.data(), table.size() * 2);
-                    if (!c.rdna3) {   // the RX 9000 kernels (pwin_reg.comp TM) read the matrices from a tile-major copy
+                    if (!c.rdna3 && !c.rdna2) {   // the RX 9000 kernels (pwin_reg.comp TM) read the matrices from a tile-major copy
                         const std::vector<uint8_t> t = tile_major();
                         s.wbt = c.gpu->create(t.size());
                         c.gpu->upload(s.wbt, t.data(), t.size());
@@ -105,11 +105,11 @@ struct ModelK : Model {
                 } catch (...) {
                     for (Buffer* x : {&s.wblob, &s.lut, &s.wbt})
                         if (x->res) c.gpu->destroy(*x);
-                    g_sw.erase(c.gpu->d3d());
+                    g_sw.erase(c.gpu->key());
                     throw;
                 }
             }
-            ++s.refs, wdev = c.gpu->d3d(), wblob = s.wblob, lut = s.lut, wbt = s.wbt;
+            ++s.refs, wdev = c.gpu->key(), wblob = s.wblob, lut = s.lut, wbt = s.wbt;
         }
         if (const char* dd = getenv("OSR_DEBUG_DUMP")) {   // development only: blob and table for tools/sr_rt_check.py
             FILE* f = _wfopen((std::filesystem::path(dd) / "blob.bin").c_str(), L"wb");
@@ -240,7 +240,8 @@ struct ModelK : Model {
             // 1440p, enc3/dec3 lose with 160+): pwin_tok.comp, one workgroup per window and block of 16 tokens. Same
             // bits either way.
             const uint32_t gx = gdiv(w + sx, 8), gy = gdiv(h + sy, 8);
-            const bool tok = n == "dec5" || ((n == "enc3" || n == "enc4" || n == "dec4" || n == "dec3") && 4 * gx * gy <= tok_max);
+            // RX 6000: not the *_t kernels (a real RX 6900 XT gets enc3_t / dec3_t wrong, kit 3 OSR_K_TOKMAX=100000)
+            const bool tok = n == "dec5" || (!c.rdna2 && (n == "enc3" || n == "enc4" || n == "dec4" || n == "dec3") && 4 * gx * gy <= tok_max);
             // enc4, dec5 and dec4 with up to half a round of windows (measured on 64 CUs: up to 24 at 1440p, not
             // enc3 / dec3 with 40-77): two dispatches, the attention by window and head (pwin_head.comp), then Wo, the
             // MLP and the output by window and token block (pwin_tok.comp OBUF). Same bits
@@ -268,6 +269,34 @@ struct ModelK : Model {
             block(L, *src, &c.B("y_" + e), i == 10 ? c.B("pdl").addr : 0, ".wu", ".bu");
             if (i < 10) src = &c.B("y_" + n);
         }
+    }
+
+    // OSR_K_STATS=1 (test kits): each stage's buffer as frames 0 and 1 left it, logged at the start of the next frame
+    // (the host has waited for it by then: osr_rt_validate does). f16 values: mean, mean |x|, max |x|, non-finite, FNV-1a
+    void stats(OsrContext& c) override {
+        static const bool on = getenv("OSR_K_STATS") != nullptr;
+        if (!on || (c.frames != 1 && c.frames != 2)) return;
+        auto one = [&](const std::string& n, const Buffer& b) {
+            std::vector<uint16_t> h(size_t(b.size / 2));
+            c.gpu->download(b, h.data(), h.size() * 2);
+            double s = 0, a = 0, m = 0;
+            uint64_t bad = 0, fnv = 14695981039346656037ull;
+            for (uint16_t v : h) {
+                fnv = (fnv ^ v) * 1099511628211ull;
+                if ((v & 0x7C00u) == 0x7C00u) {
+                    ++bad;
+                    continue;
+                }
+                const double x = std::ldexp(double((v >> 10 & 31) ? (v & 1023) | 1024 : (v & 1023)), std::max(int(v >> 10 & 31), 1) - 25) * (v & 0x8000u ? -1 : 1);
+                s += x, a += std::abs(x), m = std::max(m, std::abs(x));
+            }
+            c.log("stats frame %llu %s: %zu values, mean %.6g, mean |x| %.6g, max |x| %.6g, nonfinite %llu, fnv %016llx", (unsigned long long)(c.frames - 1),
+                  n.c_str(), h.size(), s / double(h.size()), a / double(h.size()), m, (unsigned long long)bad, (unsigned long long)fnv);
+        };
+        one("x16", c.B("x16"));
+        for (const auto& L : kLayers)
+            if (strcmp(L.name, "dec0")) one(std::string("y_") + L.name, c.B(std::string("y_") + L.name));
+        one("pdl", c.B("pdl")), one("hidden", c.B("hidden")), one("chroma", chroma[cur]), one("luma", luma[cur]), one("out", c.B("out"));
     }
 
     void evaluate(OsrContext& c, const OsrFrame& fr, bool reset, uint32_t slot) override {

@@ -31,7 +31,7 @@ using namespace onr_asi;
 
 namespace {
 
-constexpr const char* kVersion = "0.3.1-asi";
+constexpr const char* kVersion = "0.3.2-asi";
 
 const char* kDefaultIni =
     "; OpenSR plugin for OptiScaler (DLSS Super Resolution presets K / L / M on AMD RX 9000 and RX 7000).\r\n"
@@ -51,6 +51,9 @@ const char* kDefaultIni =
     "Fast=true\r\n"
     "; L / M history filter as the RTX does it (true, slower) or the cheaper earlier filter (false)\r\n"
     "HistoryFilter=false\r\n"
+    "; experimental, RX 9000 with HistoryFilter=false: the history read through the texture filter (faster, not\r\n"
+    "; the same image)\r\n"
+    "HistoryTexture=false\r\n"
     "; auto (the game's flag, or [InitFlags] AutoExposure of OptiScaler.ini), true (always compute exposure),\r\n"
     "; false (use the game's exposure texture)\r\n"
     "AutoExposure=auto\r\n"
@@ -80,6 +83,7 @@ const char* kDefaultIni =
     "Enabled=true\r\n";
 
 struct Settings {
+    bool history_tex = false;   // [OpenSR] HistoryTexture
     int auto_exposure = -1;   // -1 the game's flag ([InitFlags] AutoExposure of OptiScaler.ini first)
     int toggle_key = 0;
     std::wstring dlss_override;
@@ -301,7 +305,8 @@ bool open(Ctx& c, ID3D12Device* dev, const ngx::Parameter* p, void*& out, uint32
                ((f & ngx::kFlagDepthInverted) ? OSR_CREATE_DEPTH_INVERTED : 0) | ((f & ngx::kFlagMvJittered) ? OSR_CREATE_MV_JITTERED : 0) |
                (c.auto_exposure ? OSR_CREATE_AUTO_EXPOSURE : 0);
     const bool fast = ui::option_word(g_opt_fast) == "true", rtx_filter = ui::option_word(g_opt_filter) == "true";
-    ci.options = OSR_OPTION_GIVEN | (fast ? OSR_OPTION_FAST : 0) | (rtx_filter ? 0 : OSR_OPTION_FILTER_FAST);
+    ci.options = OSR_OPTION_GIVEN | (fast ? OSR_OPTION_FAST : 0) | (rtx_filter ? 0 : OSR_OPTION_FILTER_FAST) |
+                 (g_set.history_tex ? OSR_OPTION_HISTORY_TEX : 0);
     out = nullptr;
     const int32_t rc = g_api.Create(&ci, &out);
     if (rc == OSR_OK && out) return true;
@@ -543,7 +548,7 @@ bool start(const Host& h) {
         return false;
     }
     if (OsrGetApi(OSR_ABI_VERSION, &g_api) != OSR_OK) return false;
-    osr::embed::root = h.dir;   // opensr\ (and opensr-gfx11\ for RX 7000) beside OptiScaler, as with the DLL
+    osr::embed::root = h.dir;   // opensr\ (and opensr-gfx11\ for RX 7000, opensr-gfx103\ for RX 6000) beside OptiScaler, as with the DLL
     osr::embed::adapter_ids = kmt_ids;
 
     // the panel's options, read from the ini here (ini words: Preset auto/K/L/M, Fast true/false, HistoryFilter false/true)
@@ -559,8 +564,9 @@ bool start(const Host& h) {
     const std::string ae = ini_string("OpenSR", "AutoExposure", "auto");
     g_set.auto_exposure = ae == "true" ? 1 : ae == "false" ? 0 : -1;
     g_set.toggle_key = parse_key(ini_string("OpenSR", "ToggleKey", "Ctrl+F11"));
+    g_set.history_tex = ini_string("OpenSR", "HistoryTexture", "false") == "true";
     const std::string dp = ini_string("OpenSR", "DlssPath", "");
-    g_set.dlss_override.assign(dp.begin(), dp.end());
+    g_set.dlss_override = widen(dp.c_str());
     log("settings: preset %s, fast %s, RTX history filter %s, auto exposure %s, toggle key %s, data %s", ui::option_word(g_opt_preset).c_str(),
         ui::option_word(g_opt_fast).c_str(), ui::option_word(g_opt_filter).c_str(), ae.c_str(), key_name(g_set.toggle_key).c_str(),
         narrow(data_dir()).c_str());

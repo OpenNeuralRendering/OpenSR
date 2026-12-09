@@ -6,12 +6,19 @@
 #extension GL_EXT_shader_explicit_arithmetic_types : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
+#ifdef OSR_RDNA2   // RX 6000: f32 -> f16 to nearest even, as RDNA3 / RDNA4 do (gfx103x narrows toward zero by default)
+#extension GL_EXT_spirv_intrinsics : require
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4467], 4462, 16);
+#define OSR_PC0 layout(offset = 16)   // push dwords 0..2 unread: D3D12 cannot place them on RX 6000 (d3d12.cpp patch_elf)
+#else
+#define OSR_PC0
+#endif
 #extension GL_EXT_samplerless_texture_functions : require
 layout(local_size_x = 16, local_size_y = 4) in;
 layout(set = 0, binding = 0) uniform texture2D views[16];
 layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D outs[2];
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
-layout(push_constant) uniform P { uint64_t dst; int w; } p;
+layout(push_constant) uniform P { OSR_PC0 uint64_t dst; int w; } p;
 
 void main() {
     ivec2 q = ivec2(gl_GlobalInvocationID.xy);

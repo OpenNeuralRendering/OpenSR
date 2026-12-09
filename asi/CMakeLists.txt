@@ -5,7 +5,7 @@ add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/common ${CMAKE_BINARY_DIR}/onr_asi)
 
 set(RT ${CMAKE_CURRENT_SOURCE_DIR}/../runtime)
 add_library(OpenSR_asi SHARED opensr/opensr_asi.cpp
-    ${RT}/src/runtime.cpp ${RT}/src/model_k.cpp ${RT}/src/model_rrl.cpp ${RT}/src/d3d12.cpp ${RT}/src/vkc.cpp
+    ${RT}/src/runtime.cpp ${RT}/src/model_k.cpp ${RT}/src/model_rrl.cpp ${RT}/src/d3d12.cpp ${RT}/src/vkc.cpp ${RT}/src/vkexec.cpp ${RT}/src/split.cpp
     ${RT}/src/weights.cpp ${RT}/src/weights_rrl.cpp ${RT}/src/dll_find.cpp)
 target_include_directories(OpenSR_asi PRIVATE ${RT}/include ${RT}/src ${CMAKE_BINARY_DIR}/gen)
 # vulkan-1, d3d12 and dxgi load on first use: the plugin loads inside OptiScaler's DllMain, before the game made a device

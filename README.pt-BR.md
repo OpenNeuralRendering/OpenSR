@@ -7,7 +7,7 @@ kernels escritos do zero. É o runtime de Super Resolution do projeto OpenNR: qu
 Resolution, o OptiScaler entrega o quadro ao OpenSR. Placas RX 7000 e gráficos integrados RDNA3 / RDNA 3.5 são
 experimentais.
 
-**Estado:** 0.1.0, lançado em 30/11/2026.
+**Estado:** 0.1.2, lançado em 08/12/2026.
 
 Copyright (c) 2026 OpenNR. Licença: GPL-3.0-or-later (veja [Licença](#licença)).
 

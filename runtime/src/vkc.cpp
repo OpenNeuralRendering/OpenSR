@@ -2,6 +2,7 @@
 // Copied from OpenFG runtime/src/vkc.cpp (ours, commit d6d22ad). VkCompiler: device pick by LUID and the feature chain from gpu_fg/src/vk.cpp; pipeline_elf as OpenRR
 // (OpenNR-Denoiser gpu/src/vk.cpp Device::pipeline_elf, ours, commit 3d36ea5).
 #include "gpu.hpp"
+#include "path_u8.hpp"
 
 #include <vulkan/vulkan.h>
 
@@ -18,8 +19,9 @@ struct VkCompiler::Impl {
     VkPhysicalDevice phys = VK_NULL_HANDLE;
     VkDevice dev = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
-    VkDescriptorSetLayout vset = VK_NULL_HANDLE;   // set 0 of the *_v kernels
-    VkPipelineLayout vlayout = VK_NULL_HANDLE;
+    VkDescriptorSetLayout vset = VK_NULL_HANDLE, tset = VK_NULL_HANDLE;   // set 0 of the *_v / *_tv kernels
+    VkPipelineLayout vlayout = VK_NULL_HANDLE, tlayout = VK_NULL_HANDLE;
+    VkSampler lin = VK_NULL_HANDLE;   // the *_tv kernels' immutable linear clamp sampler (in their code, no descriptor)
     PFN_vkGetPipelineExecutableInternalRepresentationsKHR ir = nullptr;
 };
 
@@ -76,6 +78,9 @@ VkCompiler::~VkCompiler() {
         vkDestroyPipelineLayout(p_->dev, p_->layout, nullptr);
         if (p_->vlayout) vkDestroyPipelineLayout(p_->dev, p_->vlayout, nullptr);
         if (p_->vset) vkDestroyDescriptorSetLayout(p_->dev, p_->vset, nullptr);
+        if (p_->tlayout) vkDestroyPipelineLayout(p_->dev, p_->tlayout, nullptr);
+        if (p_->tset) vkDestroyDescriptorSetLayout(p_->dev, p_->tset, nullptr);
+        if (p_->lin) vkDestroySampler(p_->dev, p_->lin, nullptr);
         vkDestroyDevice(p_->dev, nullptr);
     }
     if (p_->inst) vkDestroyInstance(p_->inst, nullptr);
@@ -167,20 +172,30 @@ bool VkCompiler::init(const uint8_t luid[8], std::string& err) {
         lci.pushConstantRangeCount = 1;
         lci.pPushConstantRanges = &pcr;
         check(vkCreatePipelineLayout(p_->dev, &lci, nullptr, &p_->layout), "vkCreatePipelineLayout");
-        // the *_v kernels: kViewSrvs sampled images then 2 storage images (OpenRR's d3d_layout_)
-        VkDescriptorSetLayoutBinding db[2] = {{0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kViewSrvs, VK_SHADER_STAGE_COMPUTE_BIT},
-                                              {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kViews - kViewSrvs, VK_SHADER_STAGE_COMPUTE_BIT}};
-        VkDescriptorBindingFlags dflags[2] = {VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT};
-        VkDescriptorSetLayoutBindingFlagsCreateInfo dfi{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO};
-        dfi.bindingCount = 2;
-        dfi.pBindingFlags = dflags;
-        VkDescriptorSetLayoutCreateInfo ddi{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, &dfi};
-        ddi.bindingCount = 2;
-        ddi.pBindings = db;
-        check(vkCreateDescriptorSetLayout(p_->dev, &ddi, nullptr, &p_->vset), "vkCreateDescriptorSetLayout");
-        lci.setLayoutCount = 1;
-        lci.pSetLayouts = &p_->vset;
-        check(vkCreatePipelineLayout(p_->dev, &lci, nullptr, &p_->vlayout), "vkCreatePipelineLayout");
+        // the *_v kernels: kViewSrvs sampled images then 2 storage images (OpenRR's d3d_layout_); the *_tv kernels:
+        // kViews - kViewSrvs storage images and the immutable sampler (layout from TheAutomatic's OpenSR fork, c64c436)
+        VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+        sci.magFilter = sci.minFilter = VK_FILTER_LINEAR;
+        sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        check(vkCreateSampler(p_->dev, &sci, nullptr, &p_->lin), "vkCreateSampler");
+        auto set = [&](uint32_t nuav, bool smp, VkDescriptorSetLayout& s, VkPipelineLayout& l) {
+            VkDescriptorSetLayoutBinding db[3] = {{0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kViewSrvs, VK_SHADER_STAGE_COMPUTE_BIT},
+                                                  {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, nuav, VK_SHADER_STAGE_COMPUTE_BIT},
+                                                  {2, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, &p_->lin}};
+            VkDescriptorBindingFlags dflags[3] = {VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, 0};
+            VkDescriptorSetLayoutBindingFlagsCreateInfo dfi{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO};
+            dfi.bindingCount = smp ? 3 : 2;
+            dfi.pBindingFlags = dflags;
+            VkDescriptorSetLayoutCreateInfo ddi{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, &dfi};
+            ddi.bindingCount = smp ? 3 : 2;
+            ddi.pBindings = db;
+            check(vkCreateDescriptorSetLayout(p_->dev, &ddi, nullptr, &s), "vkCreateDescriptorSetLayout");
+            lci.setLayoutCount = 1;
+            lci.pSetLayouts = &s;
+            check(vkCreatePipelineLayout(p_->dev, &lci, nullptr, &l), "vkCreatePipelineLayout");
+        };
+        set(2, false, p_->vset, p_->vlayout);
+        set(kViews - kViewSrvs, true, p_->tset, p_->tlayout);
         p_->ir = reinterpret_cast<PFN_vkGetPipelineExecutableInternalRepresentationsKHR>(
             vkGetDeviceProcAddr(p_->dev, "vkGetPipelineExecutableInternalRepresentationsKHR"));
         if (!p_->ir) throw std::runtime_error("no vkGetPipelineExecutableInternalRepresentationsKHR");
@@ -201,9 +216,11 @@ uint32_t elf_mach(const std::vector<uint8_t>& elf) {
 }
 
 std::vector<uint8_t> VkCompiler::pipeline_elf(const std::string& path, uint32_t subgroup) {
-    std::ifstream f(path, std::ios::binary);
+    const std::filesystem::path sp = osr::u8::path(path);
+    std::ifstream f(sp, std::ios::binary);
     if (!f) throw std::runtime_error("cannot open " + path);
     std::vector<char> code((std::istreambuf_iterator<char>(f)), {});
+    if (code.empty() || (code.size() % 4) != 0) throw std::runtime_error("invalid SPIR-V size: " + path);
     VkShaderModule mod = VK_NULL_HANDLE;
     VkShaderModuleCreateInfo sci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
     sci.codeSize = code.size();
@@ -220,7 +237,8 @@ std::vector<uint8_t> VkCompiler::pipeline_elf(const std::string& path, uint32_t 
         cpi.stage.pNext = &rss;
         cpi.stage.flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
     }
-    cpi.layout = views_kernel(std::filesystem::path(path).stem().string()) ? p_->vlayout : p_->layout;
+    const std::string stem = osr::u8::text(sp.stem());
+    cpi.layout = tex_kernel(stem) ? p_->tlayout : views_kernel(stem) ? p_->vlayout : p_->layout;
     cpi.flags = VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR;
     VkPipeline pipe = VK_NULL_HANDLE;
     VkResult r = vkCreateComputePipelines(p_->dev, VK_NULL_HANDLE, 1, &cpi, nullptr, &pipe);

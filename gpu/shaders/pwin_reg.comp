@@ -57,6 +57,7 @@ layout(local_size_x = 32 * UPW) in;
 #define RM gl_CooperativeMatrixLayoutRowMajor
 #define CM gl_CooperativeMatrixLayoutColumnMajor
 #define FRAG_NSUB UPW
+#define FRAG_R2LDS 1   // RX 6000 set: the A rows of the products through LDS
 #if MODE == 2
 #define FRAG_IX 1
 #endif
@@ -79,7 +80,7 @@ layout(local_size_x = 32 * UPW) in;
 #endif
 
 layout(push_constant) uniform PC {
-    uint64_t in_, skip, out_, wb;
+    OSR_PC0 uint64_t in_; uint64_t skip, out_, wb;
     int w, h, sx, sy;
     int o_qkv, o_wo, o_w1, o_w2;
     int o_tab, o_bo, o_b1, o_b2;
@@ -151,7 +152,7 @@ void main() {
         Fa UB = Fa(p.wb + p.o_bf);
         for (int n0 = 16 * int(s); n0 < 4 * C; n0 += 16 * UPW) {
             float ub = UB.v[n0 + int(lane & 15u)];
-            MC r = MC(0.0);
+            MC r = CF(0.0);
 #if TMK
             MB wb_[CIN / 16];
             [[unroll]] for (int k = 0; k < CIN; k += 16) coopMatLoad(wb_[k / 16], WT, TT(p.o_wf, CIN, n0, k), 16, CM);
@@ -265,7 +266,7 @@ void main() {
                     ss[b] += v * v;
                 }
 #endif
-                acc[b * NT + j] = e[b * NT + j] + bo;
+                acc[b * NT + j] = MADD(e[b * NT + j], bo);
             }
         }
         [[unroll]] for (int b = 0; b < NB; ++b) {
@@ -297,7 +298,7 @@ void main() {
             coopMatLoad(bo, Fa(p.wb + p.o_bo).v, 16 * j, 0, CM);
             MH t;
             coopMatLoad(t, L, AN(16 * tb, 16 * j), 16, CM);
-            acc[b * NT + j] = MC(t) + bo;
+            acc[b * NT + j] = MADD(CF(t), bo);
 #if OSR_FRAG
             ROWS8(tr, t)
             [[unroll]] for (int i = 0; i < 8; ++i) ss += float(tr[i]) * float(tr[i]);
@@ -311,7 +312,11 @@ void main() {
         // registers, the same product and rounding per element
         [[unroll]] for (int k = 0; k < NT; ++k) {
             coopMatLoad(xa[b * NT + k], L, AN(16 * tb, 16 * k), 16, RM);
+#ifdef OSR_RDNA2
+            [[unroll]] for (int q = 0; q < 4; ++q) xa[b * NT + k][q] = f16vec2(vec2(xa[b * NT + k][q]) * rs);
+#else
             for (int i = 0; i < xa[b * NT + k].length(); ++i) xa[b * NT + k][i] = float16_t(float(xa[b * NT + k][i]) * rs);
+#endif
         }
     }
 #endif
@@ -330,9 +335,9 @@ void main() {
         FENCEK();
 #endif
         [[unroll]] for (int nt = 0; nt < 2; ++nt) {
-#define D0(b, r) MC r = MC(0.0);
+#define D0(b, r) MC r = CF(0.0);
 #define U1(b, r) r = coopMatMulAdd(xa[b * NT + k], w, r);
-#define U2(b, r) coopMatStore(MH(r), L, vo + VT(NB * int(s) + b, nt), 16, CM);
+#define U2(b, r) coopMatStore(HF(r), L, vo + VT(NB * int(s) + b, nt), 16, CM);
             FORB(D0)
 #if TMK
             [[unroll]] for (int k = 0; k < NT; ++k) {
@@ -377,11 +382,11 @@ void main() {
         coopMatLoad(b2, Fa(p.wb + p.o_b2).v, 16 * j, 0, CM);
         [[unroll]] for (int b = 0; b < NB; ++b) {
 #if OSR_FRAG
-            CPB(xb[b * NT + j], MH(acc[b * NT + j]))
+            CPB(xb[b * NT + j], HF(acc[b * NT + j]))
 #else
             for (int i = 0; i < acc[b * NT + j].length(); ++i) xb[b * NT + j][i] = float16_t(acc[b * NT + j][i]);
 #endif
-            acc[b * NT + j] += b2;
+            MADDTO(acc[b * NT + j], b2);
         }
     }
     [[unroll]] for (int n0 = 0; n0 < 4 * C; n0 += 32) {
@@ -395,9 +400,9 @@ void main() {
         [[unroll]] for (int nt = 0; nt < 2; ++nt) {
 #define M1(b, r) r = coopMatMulAdd(a, xb[b * NT + k], r);
 #if OSR_FRAG
-#define M2(b, r) r = r + bt; { MH g_; for (int i = 0; i < g_.length(); ++i) g_[i] = float16_t(gelu_poly(r[i])); CPB(hb[b * 2 + nt], g_) }
+#define M2(b, r) r = MADD(r, bt); { MH g_; for (int i = 0; i < g_.length(); ++i) g_[i] = float16_t(gelu_poly(r[i])); CPB(hb[b * 2 + nt], g_) }
 #else
-#define M2(b, r) r = r + bt; for (int i = 0; i < r.length(); ++i) hb[b * 2 + nt][i] = float16_t(gelu_poly(r[i]));
+#define M2(b, r) r = MADD(r, bt); for (int i = 0; i < r.length(); ++i) hb[b * 2 + nt][i] = float16_t(gelu_poly(r[i]));
 #endif
             FORB(D0)
             [[unroll]] for (int k = 0; k < NT; ++k) {
@@ -439,7 +444,7 @@ void main() {
         [[unroll]] for (int b = 0; b < NB; ++b)
             [[unroll]] for (int j = 0; j < NT; ++j)
 #if OSR_FRAG
-                CPB(xh[b * NT + j], MH(acc[b * NT + j]))
+                CPB(xh[b * NT + j], HF(acc[b * NT + j]))
 #else
                 for (int i = 0; i < acc[b * NT + j].length(); ++i) xh[b * NT + j][i] = float16_t(acc[b * NT + j][i]);
 #endif
@@ -504,7 +509,7 @@ void main() {
         Fa MBIAS = Fa(p.wb + p.o_bf);
         int bx = 4 * wx - p.sx / 2, by = 4 * wy - p.sy / 2;
         for (int n0 = 16 * int(s); n0 < NOUT; n0 += 16 * NW) {
-            MC r = MC(0.0);
+            MC r = CF(0.0);
 #if TMK
             MA wm_[4 * C / 16];
             [[unroll]] for (int k = 0; k < 4 * C; k += 16) coopMatLoad(wm_[k / 16], WT, TT(p.o_wf, 4 * C, n0, k), 16, RM);

@@ -6,6 +6,13 @@
 #extension GL_EXT_shader_explicit_arithmetic_types : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
+#ifdef OSR_RDNA2   // RX 6000: f32 -> f16 to nearest even, as RDNA3 / RDNA4 do (gfx103x narrows toward zero by default)
+#extension GL_EXT_spirv_intrinsics : require
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4467], 4462, 16);
+#define OSR_PC0 layout(offset = 16)   // push dwords 0..2 unread: D3D12 cannot place them on RX 6000 (d3d12.cpp patch_elf)
+#else
+#define OSR_PC0
+#endif
 
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer HlF32 { float v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2) buffer HlF16 { float16_t v[]; };

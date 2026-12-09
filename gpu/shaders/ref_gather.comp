@@ -11,7 +11,7 @@
 layout(local_size_x = 256) in;
 
 layout(push_constant) uniform PC {
-    uint64_t in_, skip, we, be, out_;
+    OSR_PC0 uint64_t in_; uint64_t skip, we, be, out_;
     int w, h, C, in_cs;
     int pw, ph, sx, sy;
     int mode, skip_cs;

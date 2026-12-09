@@ -8,6 +8,13 @@
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
 #extension GL_EXT_scalar_block_layout : require
+#ifdef OSR_RDNA2   // RX 6000: f32 -> f16 to nearest even (gfx103x narrows toward zero by default)
+#extension GL_EXT_spirv_intrinsics : require
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4467], 4462, 16);
+#define OSR_PC0 layout(offset = 16)   // push dwords 0..2 unread (osr_common.glsl)
+#else
+#define OSR_PC0
+#endif
 
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer RU32 { uint v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer RF32 { float v[]; };

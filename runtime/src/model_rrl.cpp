@@ -99,6 +99,19 @@ struct ModelRrl : Model {
     std::string blf;          // "_b0": rrl_feat / rrl_post with the earlier bilinear guess (OSR_RRL_FILTER=0, cheaper), else the measured
                               // RTX filter; before "_v" (a views kernel is told by its name ending)
     float pjx = 0, pjy = 0;
+    // OSR_OPTION_HISTORY_TEX (from TheAutomatic's OpenSR fork, c64c436): InternalHistory (ih0 / ih1), DownsampledHistory
+    // (dsh) and the dilated / nearest MV (mvd0 / mvd1, mvn) as textures, views 3..7 / UAVs 1..4 of the *_tv / *_tbv kernels
+    bool tex = false;
+    std::map<std::string, uint32_t> tst;   // their states
+    std::string vs(OsrContext& c) const { return tex ? (c.direct_in ? "_tv" : "_tbv") : c.direct_in ? "_v" : ""; }
+    void tex_move(OsrContext& c, bool post) {   // rrl_feat writes mvd / mvn and reads dsh; rrl_post the other way, and ih
+        const uint32_t R = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, U = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        const int cur = int(c.frames & 1);
+        const char* mc = cur ? "mvd1" : "mvd0";
+        for (auto [n, s] : {std::pair{mc, post ? R : U}, {cur ? "mvd0" : "mvd1", R}, {"mvn", post ? R : U}, {"dsh", post ? U : R},
+                            {cur ? "ih1" : "ih0", U}, {cur ? "ih0" : "ih1", R}})
+            c.gpu->move(c.B(n), tst[n], s);
+    }
     explicit ModelRrl(uint32_t p) : P(p) {}
     uint32_t preset() const override { return P == 1 ? OSR_PRESET_L : OSR_PRESET_M; }
 
@@ -119,8 +132,8 @@ struct ModelRrl : Model {
         c.gpu->upload(c.B("wb"), blob.bytes.data(), blob.bytes.size());
         // the Vulkan device exists only when an ELF was missing from the cache: with a warm cache the E4M3 support
         // follows from an FP8 kernel ELF being there (the cache is per adapter and driver), else the device is made
-        fp8 = !c.rdna3 && !getenv("OSR_NO_FP8") && (c.vkc ? c.vkc->fp8
-                                              : c.gpu->elf_cached((c.spv / "rrl_blk64_0f8.spv").string(), 32) || c.gpu->compiler().fp8);
+        fp8 = !c.rdna3 && !c.rdna2 && !getenv("OSR_NO_FP8") && (c.vkc ? c.vkc->fp8
+                                              : c.gpu->elf_cached(osr::u8::text(c.spv / "rrl_blk64_0f8.spv"), 32) || c.gpu->compiler().fp8);
         if (fp8) {   // byte i = E4M3 code of blob half i (the block kernels read the matrices from here)
             std::vector<uint8_t> w8((blob.bytes.size() / 2 + 255) & ~size_t(255), 0);
             for (size_t i = 0; i < blob.bytes.size() / 2; ++i) w8[i] = e4m3_code(uint16_t(blob.bytes[2 * i] | (blob.bytes[2 * i + 1] << 8)));
@@ -220,8 +233,13 @@ struct ModelRrl : Model {
         char fv[8] = {};
         const bool fast3 = (c.options & OSR_OPTION_GIVEN) ? (c.options & OSR_OPTION_FAST) != 0
                                                           : GetEnvironmentVariableA("OSR_RRL_FAST", fv, sizeof fv) && fv[0] && fv[0] != '0';
-        h8 = c.rdna3 && fast3 && !getenv("OSR_RRL_EXACT");
+        h8 = (c.rdna3 && fast3 && !getenv("OSR_RRL_EXACT")) || c.rdna2;   // RX 6000: the fast profile only (no exact kernels in its set)
+        if (c.rdna2 && (!fast3 || getenv("OSR_RRL_EXACT"))) c.log("RX 6000: L / M run the fast profile only");
         if (h8) {
+            if (c.rdna2)   // RX 6000: the f16 weight loads are merged into dword loads (gfx103x reads those from the dword below
+                           // when not 4-byte aligned): every matrix the kernels read starts on 16 bytes
+                for (const char* k : {"enc0.g1", "dec0.g1", "enc0.we1", "dec0.wu", "dec1.wu", "dec2.wu"})
+                    if (blob.off.count(k) && blob.at(k) % 16) throw std::runtime_error(std::string("RRLite: ") + k + " not 16-byte aligned");
             up_wb32(c);
             up_bu32(c);
             {   // wb16t: the f16 blob with the matrices of the C >= 64 blocks tile-major (rrl_block.comp RRL_H8 lta / ltb): each
@@ -285,23 +303,35 @@ struct ModelRrl : Model {
         c.mk("feat", uint64_t(Wn + 2) * (Hn + 2) * 20 * 2);   // one pixel more on each far side (shifted windows)
         // frame state
         c.mk("expo2", 256), c.mk("lum", 4 * (gdiv(960 * 540, 512) + 16));
-        for (const char* n : {"mvd0", "mvd1", "mve", "mvn", "hid0", "hid1", "ajab", "mvec"}) c.mk(n, R * 4);
-        for (const char* n : {"hidp", "aniso"}) c.mk(n, R * 8);
-        c.mk("dsh", uint64_t(Wd) * Hd * 4), c.mk("ih0", I * 8), c.mk("ih1", I * 8), c.mk("ohr", I * 4);
-        ldr = (c.flags & OSR_CREATE_HDR) ? "" : "_ldr";
         {   // read from the process environment as it is now (the host may set it before each Create)
             char v[8] = {};
             const bool earlier = (c.options & OSR_OPTION_GIVEN) ? (c.options & OSR_OPTION_FILTER_FAST) != 0
                                                                 : GetEnvironmentVariableA("OSR_RRL_FILTER", v, sizeof v) && v[0] == '0';
             blf = earlier ? "_b0" : "";
-            c.log("history filter: %s", blf.empty() ? "RTX (measured)" : "fast (earlier guess)");
+            const bool t = (c.options & OSR_OPTION_GIVEN) ? (c.options & OSR_OPTION_HISTORY_TEX) != 0
+                                                          : GetEnvironmentVariableA("OSR_RRL_TEX", v, sizeof v) && v[0] == '1';
+            tex = t && !blf.empty() && c.views_ok && !c.rdna3;
+            c.log("history filter: %s%s", blf.empty() ? "RTX (measured)" : "fast (earlier guess)",
+                  tex ? ", history in textures (hardware sampler)" : t ? " (history textures: needs the fast filter, views and an RX 9000)" : "");
         }
+        for (const char* n : {"mve", "hid0", "hid1", "ajab", "mvec"}) c.mk(n, R * 4);
+        for (const char* n : {"hidp", "aniso"}) c.mk(n, R * 8);
+        c.mk("ohr", I * 4);
+        if (tex) {   // no address: the kernels reach them through views (frame block 0)
+            c.b["ih0"] = c.gpu->create_tex(Wi, Hi, DXGI_FORMAT_R16G16B16A16_FLOAT), c.b["ih1"] = c.gpu->create_tex(Wi, Hi, DXGI_FORMAT_R16G16B16A16_FLOAT);
+            c.b["dsh"] = c.gpu->create_tex(Wd, Hd, DXGI_FORMAT_R10G10B10A2_UNORM);
+            for (const char* n : {"mvd0", "mvd1", "mvn"}) c.b[n] = c.gpu->create_tex(c.mw, c.mh, DXGI_FORMAT_R16G16_FLOAT);
+        } else {
+            for (const char* n : {"mvd0", "mvd1", "mvn"}) c.mk(n, R * 4);
+            c.mk("dsh", uint64_t(Wd) * Hd * 4), c.mk("ih0", I * 8), c.mk("ih1", I * 8);
+        }
+        ldr = (c.flags & OSR_CREATE_HDR) ? "" : "_ldr";
         const char* ks[] = {"rrl_blk64_0", "rrl_blk96_0", "rrl_blk128_0", "rrl_blk96_2", "rrl_blk64_2", "rrl_fc1_64_96", "rrl_fc1_96_128",
                             "rrl_fc3_128_96", "rrl_fc3_96_64", "rrl_fc3_64_32"};
         l8 = fp8 && !getenv("OSR_RRL_NOFP8") ? "_f8" : "";
         if (P == 1) c.log("L C=32 kernels: %s E4M3 conversions", l8.empty() ? "integer" : "native");
         for (const char* n : ks)
-            if (!h8 || (strcmp(n, "rrl_blk64_0") && strcmp(n, "rrl_blk96_0"))) c.K(kname(n));   // h8: enc1 / enc2 only with the merge (MFUSE)
+            if (!h8 || (strcmp(n, "rrl_blk64_0") && strcmp(n, "rrl_blk96_0") && !(c.rdna2 && !strncmp(n, "rrl_fc1", 7)))) c.K(kname(n));   // h8: enc1 / enc2 only with the merge (MFUSE)
         if (ldr.empty()) c.K("rrl_expo");
         featx = fx == "xf" ? "x" : "";
         // M with the FP8 transposed-tile fast blocks: rrl_feat writes the features as E4M3 codes (24 bytes per point) and the
@@ -310,19 +340,22 @@ struct ModelRrl : Model {
         feat8 = fp8 && tlay && !h8 && fx == "xf" && ldr.empty() && !getenv("OSR_RRL_NO_FEAT8") &&
                 (P == 2 ? fxs("rrl_blk64_0mf8t").rfind("xf", 0) == 0 : kname("rrl_blk32_1").find("txf") != std::string::npos);
         if (feat8) c.log("features as E4M3 codes (24 bytes per point)");
-        c.K("rrl_down" + ldr + featx);
-        c.K("rrl_feat" + ldr + blf + featx);
-        c.K((P == 1 ? "rrl_post4" : "rrl_post3") + ldr + blf + featx);
+        k64(c, "rrl_down" + ldr + featx);
+        k64(c, "rrl_feat" + ldr + blf + featx + (tex ? "_tbv" : ""));
+        k64(c, (P == 1 ? "rrl_post4" : "rrl_post3") + ldr + blf + featx + (tex ? "_tbv" : ""));
         if (c.views_ok) {
-            c.K("rrl_feat" + ldr + blf + featx + "_v");
-            c.K((P == 1 ? "rrl_post4" : "rrl_post3") + ldr + blf + featx + "_v");
-            for (const char* s : {"_v", "_i_v", "_io_v"}) c.K("rrl_down" + ldr + featx + s);
+            k64(c, "rrl_feat" + ldr + blf + featx + (tex ? "_tv" : "_v"));
+            k64(c, (P == 1 ? "rrl_post4" : "rrl_post3") + ldr + blf + featx + (tex ? "_tv" : "_v"));
+            for (const char* s : {"_v", "_i_v", "_io_v"}) k64(c, "rrl_down" + ldr + featx + s);
             if (ldr.empty()) c.K("rrl_expo_v");
         }
         if (hm) c.K(hmk());
         if (P == 1)
-            for (const char* n : {"rrl_blk32_1", "rrl_blk32_2h", "rrl_fc1_32_64"}) c.K(kname(n) + (feat8 && !strcmp(n, "rrl_blk32_1") ? "e8" : ""));
-        else
+            for (const char* n : {"rrl_blk32_1", "rrl_blk32_2h", "rrl_fc1_32_64"}) {
+                if (c.rdna2 && !strcmp(n, "rrl_fc1_32_64")) continue;   // unused with the merges in the blocks; not in the RX 6000 set
+                c.K(kname(n) + (feat8 && !strcmp(n, "rrl_blk32_1") ? "e8" : ""));
+            }
+        else if (!(c.rdna2 && hm))   // the M head in the dec1 block: no fc2 / head kernels in the RX 6000 set
             for (const char* n : {"rrl_fc2_0_64", fp8 ? (tlay && fxs("rrl_head1u") == "xf" ? "rrl_head1ux" : "rrl_head1u") : "rrl_head1"}) c.K(kname(n));
         if (tlay || h8)   // the merges in the staging of the next block (MFUSE)
             for (const char* n : {P == 1 ? "rrl_blk64_0m32f8t" : "rrl_blk64_0mf8t", "rrl_blk96_0mf8t", "rrl_blk128_0mf8t"}) c.K((h8 ? h8n(n) : n) + fxs(n));
@@ -377,6 +410,40 @@ struct ModelRrl : Model {
         }
         return true;
     }
+    // OSR_K_STATS=1 (test kits): the network's tensors and the frame state frames 0 and 1 left (model_k.cpp stats): E4M3
+    // tensors decoded per byte, the rest as f16
+    void stats(OsrContext& c) override {
+        static const bool on = getenv("OSR_K_STATS") != nullptr;
+        if (!on || (c.frames != 1 && c.frames != 2)) return;
+        auto one = [&](const char* n, bool e8) {
+            if (!c.b.count(n)) return;
+            const Buffer& b = c.B(n);
+            std::vector<uint8_t> h(size_t(b.size));
+            c.gpu->download(b, h.data(), h.size());
+            double s = 0, a = 0, m = 0;
+            uint64_t cnt = 0, bad = 0, fnv = 14695981039346656037ull;
+            for (size_t i = 0; i + (e8 ? 1 : 2) <= h.size(); i += e8 ? 1 : 2) {
+                const uint32_t v = e8 ? h[i] : uint32_t(h[i] | (h[i + 1] << 8));
+                fnv = (fnv ^ v) * 1099511628211ull, ++cnt;
+                double x;
+                if (e8) {
+                    if ((v & 0x7Fu) == 0x7Fu) { ++bad; continue; }
+                    const int e = int(v >> 3 & 15), f = int(v & 7);
+                    x = std::ldexp(double(e ? f | 8 : f), std::max(e, 1) - 10);
+                } else {
+                    if ((v & 0x7C00u) == 0x7C00u) { ++bad; continue; }
+                    x = std::ldexp(double((v >> 10 & 31) ? (v & 1023) | 1024 : (v & 1023)), std::max(int(v >> 10 & 31), 1) - 25);
+                }
+                if (v & (e8 ? 0x80u : 0x8000u)) x = -x;
+                s += x, a += std::abs(x), m = std::max(m, std::abs(x));
+            }
+            c.log("stats frame %llu %s: %llu values, mean %.6g, mean |x| %.6g, max |x| %.6g, nonfinite %llu, fnv %016llx", (unsigned long long)(c.frames - 1), n,
+                  (unsigned long long)cnt, s / double(cnt), a / double(cnt), m, (unsigned long long)bad, (unsigned long long)fnv);
+        };
+        one("feat", false);
+        for (const char* n : {"e0", "e1", "e2", "tA", "tB", "u2", "d2", "u1", "d1"}) one(n, true);
+        for (const char* n : {"hid0", "hid1", "aniso", "ajab", "mvec", "out"}) one(n, false);
+    }
     static bool skip(const char* k) { const char* sk = getenv("OSR_RRL_SKIP"); return sk && (strstr(sk, k) || strstr(k, sk)); }   // development: timing ablation
     std::string fxs(const std::string& n) const {   // development: OSR_RRL_FASTONLY=a,b,... limits the FAST kernels to names holding one of them
         const char* o = getenv("OSR_RRL_FASTONLY");
@@ -423,6 +490,7 @@ struct ModelRrl : Model {
     void block(OsrContext& c, const char* kern, const char* src, const char* skip, const char* dst, uint32_t w, uint32_t h, bool enc,
                uint64_t frame, const std::string& st, uint64_t dst_addr = 0, const char* mst = nullptr) {
         if (const char* sk = getenv("OSR_RRL_SKIP"); sk && strstr(kern, sk)) return;   // development: leave a kernel out (timing ablation)
+        if (const char* o = getenv("OSR_RRL_ONLY"); o && st != o) return;   // development: time one stage (output is garbage)
         const bool odd = frame & 1;
         const int sx = enc ? (odd ? 0 : 2) : (odd ? 2 : 0), sy = enc ? 2 : 0;
         uint32_t nwx = (w + sx + 3) / 4, nwy = (h + sy + 3) / 4;
@@ -464,6 +532,7 @@ struct ModelRrl : Model {
     void fc(OsrContext& c, const char* kern, int kind, const char* src, const char* dst, uint32_t iw, uint32_t ih, uint32_t ow_, uint32_t oh_,
             const std::string& wk, const std::string& bk) {
         if (const char* sk = getenv("OSR_RRL_SKIP"); sk && strstr(kern, sk)) return;   // development: leave a kernel out (timing ablation)
+        if (const char* o = getenv("OSR_RRL_ONLY"); o && "up" + wk.substr(3, 1) != o) return;   // the ups: up2, up1, up0
         const uint32_t nx = kind == 3 ? iw : ow_, ny = kind == 3 ? (fp8 || h8 ? need(ih, false) : ih) : oh_;   // ups: only the rows the decoders read
         const std::string kn = kname(kern);
         const bool b32 = kn.size() > 3 && kn.compare(kn.size() - 2, 2, "8x") == 0;   // f8x / h8x: bias from bu32, 32 pixels per subgroup
@@ -488,19 +557,22 @@ struct ModelRrl : Model {
         const char* mvd[2] = {"mvd0", "mvd1"};
         const char* hid[2] = {"hid0", "hid1"};
         const char* ih[2] = {"ih0", "ih1"};
-        if (reset) pjx = fr.jitter_x, pjy = fr.jitter_y;
+        // a NaN or infinite jitter from the game would index rrl_post's splat tile out of range: taken as 0 (as the K)
+        const float jx = std::isfinite(fr.jitter_x) ? fr.jitter_x : 0.0f, jy = std::isfinite(fr.jitter_y) ? fr.jitter_y : 0.0f;
+        if (reset) pjx = jx, pjy = jy;
 
         uint8_t* pb = c.slot_ptr(slot);
         memset(pb, 0, 512);
         {
             Blk p{pb};
             p.i(0, {int(rw), int(rh), int(Wn), int(Hn), int(Wi), int(Hi), int(Wd), int(Hd), int(c.ow), int(c.oh)});
-            p.f2(40, fr.jitter_x, fr.jitter_y);
+            p.f2(40, jx, jy);
             p.f2(48, pjx * (float(rw) / float(prw)), pjy * (float(rh) / float(prh)));
             p.f2(56, fr.mv_scale_x != 0 ? fr.mv_scale_x : 1.0, fr.mv_scale_y != 0 ? fr.mv_scale_y : 1.0);
             p.f2(352, float(rw) / float(c.ow), float(rh) / float(c.oh));   // after the frame block: rrl_down's alpha scale (render / output)
             p.f2(360, float(rw) / float(Wi), float(rh) / float(Hi));       // rrl_post: render / internal size
             p.f2(368, 1.0f / float(rw), 1.0f / float(rh));                 // rrl_post: 1 / render size
+            if (tex) p.f2(376, 1.0 / c.mw, 1.0 / c.mh), p.f2(384, 1.0 / Wi, 1.0 / Hi);   // rrl_frame.glsl RrlTexX
             p.i(64, {reset ? 1 : 0, int(f & 0x7fffffff), (c.flags & OSR_CREATE_DEPTH_INVERTED) ? 1 : 0, int(P)});
             if (P == 1) p.f2(80, 5.137703895568848, 0.08225890249013901);
             else p.f2(80, 9.045065879821777, 0.22356849908828735);
@@ -524,7 +596,14 @@ struct ModelRrl : Model {
 
         // input stage: exposure, enc0 front
         if (ldr.empty()) expo_dispatch(c, fb, rw, rh);
-        if (!skip("rrl_feat")) run64(c, "rrl_feat" + ldr + (feat8 ? "_f8" : "") + blf + featx + (c.direct_in ? "_v" : ""), gdiv(Wn + 2, 16), gdiv(Hn + 2, 16), fb);
+        if (tex) {
+            const uint32_t S = DXGI_FORMAT_R16G16B16A16_FLOAT, D = DXGI_FORMAT_R10G10B10A2_UNORM, V = DXGI_FORMAT_R16G16_FLOAT;
+            auto r = [&](const char* n) { return static_cast<ID3D12Resource*>(c.B(n).res); };
+            c.gpu->srv(r(ih[prv]), 3, S), c.gpu->srv(r("dsh"), 4, D), c.gpu->srv(r(mvd[prv]), 5, V), c.gpu->srv(r(mvd[cur]), 6, V), c.gpu->srv(r("mvn"), 7, V);
+            c.gpu->uav(r(ih[cur]), kViewSrvs + 1, S), c.gpu->uav(r("dsh"), kViewSrvs + 2, D), c.gpu->uav(r(mvd[cur]), kViewSrvs + 3, V), c.gpu->uav(r("mvn"), kViewSrvs + 4, V);
+            tex_move(c, false);
+        }
+        if (!skip("rrl_feat")) run64(c, "rrl_feat" + ldr + (feat8 ? "_f8" : "") + blf + featx + vs(c), gdiv(Wn + 2, 16), gdiv(Hn + 2, 16), fb);
         c.gpu->stamp();
 
         // network
@@ -567,16 +646,23 @@ struct ModelRrl : Model {
         c.gpu->stamp();
 
         // post + downsample into "out"
+        if (tex) tex_move(c, true);
         if (!skip("rrl_post")) post_dispatch(c, fb);
         if (!skip("rrl_down")) down_dispatch(c, fb);
-        pjx = fr.jitter_x, pjy = fr.jitter_y;
+        pjx = jx, pjy = jy;
     }
 
     // The front / back kernels (rrl_feat, rrl_post, rrl_down: no cooperative matrices, no subgroup-size-dependent code) as wave64:
     // half the instruction stream per pixel, the same results (measured M 1080p Q: -0,009 feat, -0,018 post, -0,009 down).
-    // OSR_RRL_WAVE32=1 keeps wave32.
+    // rrl_post / rrl_down too on RX 9000 (RX 7000: OSR_RRL_WAVE64_ALL=1). OSR_RRL_WAVE32=1 keeps wave32.
+    // (create loads them here too: a kernel loaded once through c.K stays wave32)
+    void k64(OsrContext& c, const std::string& n) {
+        if (c.k.count(n)) return;
+        if (!getenv("OSR_RRL_WAVE32") && (n.rfind("rrl_feat", 0) == 0 || !c.rdna3 || getenv("OSR_RRL_WAVE64_ALL"))) c.k[n] = c.gpu->load(osr::u8::text(c.spv / (n + ".spv")), 64);
+        else c.K(n);
+    }
     void run64(OsrContext& c, const std::string& n, uint32_t gx, uint32_t gy, const PC& pc) {
-        if (!getenv("OSR_RRL_WAVE32") && (n.rfind("rrl_feat", 0) == 0 || getenv("OSR_RRL_WAVE64_ALL")) && !c.k.count(n)) c.k[n] = c.gpu->load((c.spv / (n + ".spv")).string(), 64);
+        k64(c, n);
         c.run(n, gx, gy, pc);
     }
     // geometry of the front / back kernels (gpu/shaders/rrl_expo.comp, rrl_post.comp, rrl_down.comp headers)
@@ -591,7 +677,7 @@ void ModelRrl::expo_dispatch(OsrContext& c, const PC& fb, uint32_t rw, uint32_t 
     c.run(n, G, 1, fb);
     c.run(n, 1, 2, fb);
 }
-void ModelRrl::post_dispatch(OsrContext& c, const PC& fb) { run64(c, (P == 1 ? "rrl_post4" : "rrl_post3") + ldr + blf + featx + (c.direct_in ? "_v" : ""), gdiv(Wi, 16), gdiv(Hi, 32), fb); }
+void ModelRrl::post_dispatch(OsrContext& c, const PC& fb) { run64(c, (P == 1 ? "rrl_post4" : "rrl_post3") + ldr + blf + featx + vs(c), gdiv(Wi, 16), gdiv(Hi, 32), fb); }
 void ModelRrl::down_dispatch(OsrContext& c, const PC& fb) { run64(c, "rrl_down" + ldr + featx + (c.direct_in ? (c.direct_out ? "_io_v" : "_i_v") : c.direct_out ? "_v" : ""), gdiv(c.ow, 16), gdiv(c.oh, 16), fb); }
 
 }  // namespace

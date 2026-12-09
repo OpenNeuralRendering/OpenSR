@@ -8,20 +8,27 @@
 #extension GL_EXT_shader_explicit_arithmetic_types : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
+#ifdef OSR_RDNA2   // RX 6000: f32 -> f16 to nearest even, as RDNA3 / RDNA4 do (gfx103x narrows toward zero by default)
+#extension GL_EXT_spirv_intrinsics : require
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4467], 4462, 16);
+#define OSR_PC0 layout(offset = 16)   // push dwords 0..2 unread: D3D12 cannot place them on RX 6000 (d3d12.cpp patch_elf)
+#else
+#define OSR_PC0
+#endif
 #extension GL_EXT_scalar_block_layout : require
 layout(local_size_x = 16, local_size_y = 16) in;
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 8) buffer F16x4 { f16vec4 v[]; };
 layout(push_constant, scalar) uniform P {
-    uint64_t src, dst;
+    OSR_PC0 uint64_t src; uint64_t dst;
     uint pitch;
     int w, h, mode, fmt, has;
     float scale;
 } p;
 
 const int F_RGBA8 = 1, F_BGRA8 = 2, F_RGB10A2 = 3, F_RGBA16F = 4, F_RG16F = 5, F_RG32F = 6, F_R32F = 7, F_R16F = 8,
-          F_R16 = 9, F_R11G11B10F = 10, F_RGBA32F = 11, F_D24 = 12;
+          F_R16 = 9, F_R11G11B10F = 10, F_RGBA32F = 11, F_D24 = 12, F_RGB9E5 = 13;
 
 uint ld(uint o) { return U32(p.src).v[o >> 2]; }
 // sRGB -> linear of byte k, rounded to f16 (two per word)
@@ -89,6 +96,10 @@ vec4 texel(int x, int y) {
     } else if (fmt == F_RGBA32F) {
         uint o = row + uint(x) * 16u;
         v = vec4(uintBitsToFloat(ld(o)), uintBitsToFloat(ld(o + 4u)), uintBitsToFloat(ld(o + 8u)), uintBitsToFloat(ld(o + 12u)));
+    } else if (fmt == F_RGB9E5) {
+        uint w = ld(row + uint(x) * 4u);
+        float s = uintBitsToFloat(((w >> 27) + 103u) << 23);
+        v = vec4(float(w & 511u) * s, float((w >> 9) & 511u) * s, float((w >> 18) & 511u) * s, 1.0);
     }
     return v;
 }

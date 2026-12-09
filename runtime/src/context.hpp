@@ -11,6 +11,7 @@
 #include "opensr_api.h"
 
 #include "gpu.hpp"
+#include "path_u8.hpp"
 #include "weights.hpp"
 
 #include <cstdio>
@@ -24,7 +25,7 @@
 
 namespace osr {
 
-enum Fmt { F_NONE = 0, F_RGBA8 = 1, F_BGRA8, F_RGB10A2, F_RGBA16F, F_RG16F, F_RG32F, F_R32F, F_R16F, F_R16, F_R11G11B10F, F_RGBA32F, F_D24 };
+enum Fmt { F_NONE = 0, F_RGBA8 = 1, F_BGRA8, F_RGB10A2, F_RGBA16F, F_RG16F, F_RG32F, F_R32F, F_R16F, F_R16, F_R11G11B10F, F_RGBA32F, F_D24, F_RGB9E5 };
 Fmt fmt_of(DXGI_FORMAT f);
 uint32_t bpp(Fmt f);
 inline uint32_t pitch_of(uint32_t w, Fmt f) { return (w * bpp(f) + 255u) & ~255u; }
@@ -67,6 +68,7 @@ struct Model {
     virtual void evaluate(OsrContext& c, const OsrFrame& fr, bool reset, uint32_t slot) = 0;
     virtual uint32_t preset() const = 0;
     virtual void destroy(OsrContext&) {}
+    virtual void stats(OsrContext&) {}   // tests: logs the buffers the previous frame left (before this frame's recording)
     // creation flags the model takes (throws std::invalid_argument on the rest); by default HDR colour and motion
     // vectors at render resolution only. MV at output resolution: the "mv" buffer is output sized.
     virtual void check_flags(uint32_t flags) const {
@@ -99,6 +101,7 @@ struct OsrContext {
     std::filesystem::path spv;
     std::wstring cache_root;   // ci.cache_dir or the default: also where the places of another build's weights are kept
     bool rdna3 = false;   // spv holds the kernels built for RDNA3's fragment layout (marker rdna3.txt, CMake OSR_GFX11)
+    bool rdna2 = false;   // spv holds the RX 6000 kernels, no matrix instructions (marker rdna2.txt, CMake OSR_RDNA2)
     uint32_t mw = 0, mh = 0, ow = 0, oh = 0, nw = 0, nh = 0, opitch = 0, flags = 0;
     uint32_t options = 0;   // OsrCreateOptions; without OSR_OPTION_GIVEN the environment decides
     // this frame's output format; a model that stores it itself into "raw_out" (rows of pitch_of bytes) sets
@@ -109,6 +112,7 @@ struct OsrContext {
     bool views_ok = false;                       // the model's *_v kernels may run (create-time check passed)
     bool direct_in = false, direct_out = false;  // this frame: inputs read through views, output stored through one
     int last_path = 0;                           // logged when it changes
+    uint64_t skipped = 0;                        // Vulkan executor: frames whose list could not be cut yet
     std::map<std::string, Buffer> b;
     Buffer prm;   // upload ring: per slot kSlotBytes
     static constexpr uint32_t kSlotBytes = 1024;
@@ -120,21 +124,23 @@ struct OsrContext {
     ~OsrContext();
     void log(const char* fmt, ...);
     Buffer& B(const std::string& n) { return b.at(n); }
+    // the buffers the game's list copies into or out of (runtime.cpp: ingest, output)
+    static bool shared(const std::string& n) { return n == "color" || n == "depth" || n == "mv" || n == "out" || !n.compare(0, 4, "raw_"); }
     Buffer& mk(const std::string& n, uint64_t size) {
         auto& x = b[n];
-        if (!x.res) x = gpu->create(size);
+        if (!x.res) x = gpu->create(size, shared(n));
         return x;
     }
     void ensure(const std::string& n, uint64_t size) {
         auto& x = b[n];
         if (x.res && x.size >= size) return;
         if (x.res) gpu->destroy(x);
-        x = gpu->create(size);
+        x = gpu->create(size, shared(n));
     }
     const Kernel& K(const std::string& n) {
         auto it = k.find(n);
         if (it != k.end()) return it->second;
-        Kernel& x = k[n] = gpu->load((spv / (n + ".spv")).string(), 32);
+        Kernel& x = k[n] = gpu->load(osr::u8::text(spv / (n + ".spv")), 32);
         if (!x.compiler.empty()) log("kernel %s: %s", n.c_str(), x.compiler.c_str());
         return x;
     }

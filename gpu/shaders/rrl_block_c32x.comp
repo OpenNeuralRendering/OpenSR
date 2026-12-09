@@ -63,15 +63,19 @@ layout(local_size_x = 32 * RRL_WPG) in;
 #define MAA MA
 #define MBB MB
 #define FRAG_NSUB RRL_WPG
+#define FRAG_R2LDS 1   // RX 6000 set: the A rows of the products through LDS
 #include "osr_frag.glsl"
 #include "rrl_h8.glsl"
+#ifdef OSR_RDNA2
+#define ZC0(z) CF(0.0)
+#endif
 #else
 #define MAA coopmat<floate4m3_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
 #define MBB coopmat<floate4m3_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
 #endif
 
 layout(push_constant, scalar) uniform PC {
-    uint64_t in_, skip, out_, wb;
+    OSR_PC0 uint64_t in_; uint64_t skip, out_, wb;
     int w, h, sx, sy;
     int o_st;       // byte offset of the stage weights (g1) in wb
     int o_emb;      // MODE 1: byte offset of we1; MODE 2: of the up matrix
@@ -81,7 +85,25 @@ layout(push_constant, scalar) uniform PC {
     uint64_t wb32;  // the blob in f32 (element i = half i of wb)
     uint64_t wb8p;  // wb8 with the 32-byte chunks in the order of ld2a
 } p;
+#ifndef ZC0
+#define ZC0(z) MC(z * float16_t(0.0))
+#endif
+#ifndef RRL_H8   // HF of include/osr_frag.glsl
+#define HF(x) MH(x)
+#endif
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer RU4 { uvec4 v[]; };
+#ifdef OSR_RDNA2   // a lane's 8 elements of a row-major A / column-major B tile are 16 contiguous bytes: one aligned load
+// (offsets and strides are multiples of 8 halves; the host refuses a blob whose weights don't start at 16 bytes)
+uvec4 ld16(uint64_t base, int off, int st) { return RU4(base + uint64_t(2 * (off + int(FL_) * st + 8 * int(FH_)))).v[0]; }
+void lda16(uint64_t base, int off, int st, out MA a) {
+    const uvec4 q = ld16(base, off, st);
+    a = MA(unpackFloat2x16(q.x), unpackFloat2x16(q.y), unpackFloat2x16(q.z), unpackFloat2x16(q.w));
+}
+void ldb16(uint64_t base, int off, int st, out MB b) {
+    const uvec4 q = ld16(base, off, st);
+    [[unroll]] for (int i = 0; i < 4; ++i) { const f16vec2 v = unpackFloat2x16(q[i]); b[2 * i] = v.x; b[2 * i + 1] = v.y; }
+}
+#endif
 layout(buffer_reference, std430, buffer_reference_align = 8) buffer RU64 { uvec2 v[]; };
 #define WF RF32(p.wb32).v
 #ifdef RRL_H8
@@ -160,12 +182,22 @@ void q8ab(MC r, out MA a, out MB b) { q8b(r, b); }
 MA atr(MB b) { MA a; BTOA(a, b) return a; }
 #define UA(a, b) atr(b)
 void ld2a(uint64_t base, int off, int st, out MA a0, out MA a1) {   // base = the f16 weights
+#ifdef OSR_RDNA2
+    lda16(base, off, st, a0);
+    lda16(base, off + 16, st, a1);
+#else
     coopMatLoad(a0, RF16(base).v, off, st, RM);
     coopMatLoad(a1, RF16(base).v, off + 16, st, RM);
+#endif
 }
 void ld2b(uint64_t base, int off, int st, out MB b0, out MB b1) {
+#ifdef OSR_RDNA2
+    ldb16(base, off, st, b0);
+    ldb16(base, off + 16, st, b1);
+#else
     coopMatLoad(b0, RF16(base).v, off, st, CM);
     coopMatLoad(b1, RF16(base).v, off + 16, st, CM);
+#endif
 }
 vec4 w8f(uint w) {   // NaN codes -> 0
     uint tq = w & 0x7F7F7F7Fu;
@@ -249,6 +281,24 @@ vec4 w8f(uint w) {
 }
 #endif
 
+#if !defined(RRL_H8) && MODE == 1
+// an f32 tile of wb32 (column major, stride s: 0 for the bias / gain columns, 16 for the position bias) as two 16-byte
+// loads per lane from a uniform base + a 32-bit lane offset (lane l: column l % 16, rows 8 (l / 16) .. + 7): the saddr
+// form, no 64-bit address held per lane (enc0: 121 -> 120 VGPRs); the same values as coopMatLoad
+MC ldtf(int o, int s) {
+    const uint l = gl_SubgroupInvocationID;
+    const uint64_t b = p.wb32 + uint64_t(uint(o) << 2u);
+    const uint lo = ((l >> 4u) << 5u) + (l & 15u) * uint(4 * s);
+    const uvec4 q0 = RU4(b + uint64_t(lo)).v[0], q1 = RU4(b + uint64_t(lo + 16u)).v[0];
+    MC m;
+    [[unroll]] for (int i = 0; i < 4; ++i) { m[i] = uintBitsToFloat(q0[i]); m[4 + i] = uintBitsToFloat(q1[i]); }
+    return m;
+}
+#define LDF(m, o, s) m = ldtf(o, s);
+#else
+#define LDF(m, o, s) coopMatLoad(m, WF, o, s, CM);
+#endif
+
 // RMSNorm in f32 (native rsqrt) of the NW windows (x^T tiles 2 n, 2 n + 1), output E4M3 as A and B fragments; each gain
 // tile loaded once for all of them
 void rms_f(MC xf[2 * NW], int og, out MAA ta[2 * NW], out MBB tb[2 * NW]) {
@@ -270,7 +320,7 @@ void rms_f(MC xf[2 * NW], int og, out MAA ta[2 * NW], out MBB tb[2 * NW]) {
         MC gt = gts[j];
 #else
         MC gt;
-        coopMatLoad(gt, WF, og + 16 * j, 0, CM);
+        LDF(gt, og + 16 * j, 0)
 #endif
         [[unroll]] for (int n = 0; n < NW; ++n) {
             MC v;
@@ -288,7 +338,7 @@ void attn_xf(inout MC xf[2 * NW], out MBB atb[2 * NW]) {
     {
         MH z;
         coopMatLoad(z, RF16(p.wb).v, st + O_PB, 0, RM);
-        zc = MC(z * float16_t(0.0));
+        zc = ZC0(z);
     }
     MAA at[2 * NW];
     MBB atq[2 * NW];
@@ -299,12 +349,12 @@ void attn_xf(inout MC xf[2 * NW], out MBB atb[2 * NW]) {
         [[unroll]] for (int j = 0; j < 2; ++j) coopMatLoad(bts[j], WF, st + O_BO + 16 * j, 0, CM);
         subgroupMemoryBarrierBuffer();
         [[unroll]] for (int j = 0; j < 2; ++j)
-            [[unroll]] for (int n = 0; n < NW; ++n) xf[2 * n + j] = xf[2 * n + j] + bts[j];
+            [[unroll]] for (int n = 0; n < NW; ++n) xf[2 * n + j] = MADD(xf[2 * n + j], bts[j]);
     }
 #else
     [[unroll]] for (int j = 0; j < 2; ++j) {
         MC bt;
-        coopMatLoad(bt, WF, st + O_BO + 16 * j, 0, CM);
+        LDF(bt, st + O_BO + 16 * j, 0)
         [[unroll]] for (int n = 0; n < NW; ++n) xf[2 * n + j] = xf[2 * n + j] + bt;
     }
 #endif
@@ -313,7 +363,7 @@ void attn_xf(inout MC xf[2 * NW], out MBB atb[2 * NW]) {
         MAA qa[2 * NW]; MBB qb[2 * NW]; MA va[2 * NW];
 #ifdef RRL_H8   // the position bias of this head first, waited for only at the scores
         MC pbias;
-        coopMatLoad(pbias, WF, st + O_PB + hh * 256, 16, CM);
+        LDF(pbias, st + O_PB + hh * 256, 16)
         subgroupMemoryBarrierBuffer();
 #endif
         [[unroll]] for (int nt = 0; nt < 2; ++nt) {
@@ -333,7 +383,7 @@ void attn_xf(inout MC xf[2 * NW], out MBB atb[2 * NW]) {
                 MC r = zc;
                 r = coopMatMulAdd(UA(at[2 * n], atq[2 * n]), b0, r);
                 r = coopMatMulAdd(UA(at[2 * n + 1], atq[2 * n + 1]), b1, r);
-                MH v = MH(r);
+                MH v = HF(r);
 #ifdef RRL_H8
                 CPA(va[2 * n + nt], v)
 #else
@@ -343,14 +393,14 @@ void attn_xf(inout MC xf[2 * NW], out MBB atb[2 * NW]) {
         }
 #ifndef RRL_H8
         MC pbias;
-        coopMatLoad(pbias, WF, st + O_PB + hh * 256, 16, CM);
+        LDF(pbias, st + O_PB + hh * 256, 16)
 #endif
         [[unroll]] for (int n = 0; n < NW; ++n) {
             MB pb;
             {
                 MC r = pbias;
                 [[unroll]] for (int kk = 0; kk < 2; ++kk) r = coopMatMulAdd(UA(qa[2 * n + kk], qb[2 * n + kk]), qb[2 * n + kk], r);
-                MH sc = MH(r);
+                MH sc = HF(r);
 #ifdef SM_SCALAR
                 float16_t nm[8];
                 [[unroll]] for (int i = 0; i < 8; ++i) nm[i] = exp_num(sc[i]);
@@ -386,10 +436,15 @@ void attn_xf(inout MC xf[2 * NW], out MBB atb[2 * NW]) {
         [[unroll]] for (int j = 0; j < 2; ++j) {
             MA a0, a1;
             ld2a(WS8, O_WO + (16 * j) * X + 32 * hh, X, a0, a1);
+#if defined(OSR_MMA2) && NW == 2
+            MMA2(a0, obs[0 * 2 * H + 2 * hh], obs[1 * 2 * H + 2 * hh], xf[2 * 0 + j], xf[2 * 1 + j])
+            MMA2(a1, obs[0 * 2 * H + 2 * hh + 1], obs[1 * 2 * H + 2 * hh + 1], xf[2 * 0 + j], xf[2 * 1 + j])
+#else
             [[unroll]] for (int n = 0; n < NW; ++n) {
                 xf[2 * n + j] = coopMatMulAdd(a0, obs[n * 2 * H + 2 * hh], xf[2 * n + j]);
                 xf[2 * n + j] = coopMatMulAdd(a1, obs[n * 2 * H + 2 * hh + 1], xf[2 * n + j]);
             }
+#endif
         }
 #endif
     }
@@ -398,10 +453,15 @@ void attn_xf(inout MC xf[2 * NW], out MBB atb[2 * NW]) {
         [[unroll]] for (int k = 0; k < 2 * H; k += 2) {
             MAA a0, a1;
             ld2a(WS8, O_WO + (16 * j) * X + 16 * k, X, a0, a1);
+#if defined(OSR_MMA2) && NW == 2
+            MMA2(a0, obs[0 * 2 * H + k], obs[1 * 2 * H + k], xf[2 * 0 + j], xf[2 * 1 + j])
+            MMA2(a1, obs[0 * 2 * H + k + 1], obs[1 * 2 * H + k + 1], xf[2 * 0 + j], xf[2 * 1 + j])
+#else
             [[unroll]] for (int n = 0; n < NW; ++n) {
                 xf[2 * n + j] = coopMatMulAdd(a0, obs[n * 2 * H + k], xf[2 * n + j]);
                 xf[2 * n + j] = coopMatMulAdd(a1, obs[n * 2 * H + k + 1], xf[2 * n + j]);
             }
+#endif
         }
 #endif
     rms_f(xf, st + O_G2, at, atb);
@@ -410,11 +470,11 @@ void attn_xf(inout MC xf[2 * NW], out MBB atb[2 * NW]) {
     [[unroll]] for (int j = 0; j < JO; ++j) coopMatLoad(bts[j], WF, st + O_B2 + 16 * j, 0, CM);
     subgroupMemoryBarrierBuffer();
     [[unroll]] for (int j = 0; j < JO; ++j)
-        [[unroll]] for (int n = 0; n < NW; ++n) xf[2 * n + j] = xf[2 * n + j] + bts[j];
+        [[unroll]] for (int n = 0; n < NW; ++n) xf[2 * n + j] = MADD(xf[2 * n + j], bts[j]);
 #else
     [[unroll]] for (int j = 0; j < JO; ++j) {
         MC bt;
-        coopMatLoad(bt, WF, st + O_B2 + 16 * j, 0, CM);
+        LDF(bt, st + O_B2 + 16 * j, 0)
         [[unroll]] for (int n = 0; n < NW; ++n) xf[2 * n + j] = xf[2 * n + j] + bt;
     }
 #endif
@@ -467,7 +527,7 @@ void stage(int wx, int wy, out MC xf[2]) {
 #ifdef RRL_H8   // the four bias tiles at once
     MC be[4];
     [[unroll]] for (int nt = 0; nt < 2; ++nt) {
-        coopMatLoad(be[nt], WF, e + O_BE1 + 16 * nt, 0, CM);
+        LDF(be[nt], e + O_BE1 + 16 * nt, 0)
         coopMatLoad(be[2 + nt], WF, e + O_BE2 + 16 * nt, 0, CM);
     }
     subgroupMemoryBarrierBuffer();
@@ -477,7 +537,7 @@ void stage(int wx, int wy, out MC xf[2]) {
         MC r = be[nt];
 #else
         MC r;
-        coopMatLoad(r, WF, e + O_BE1 + 16 * nt, 0, CM);
+        LDF(r, e + O_BE1 + 16 * nt, 0)
 #endif
         MAA a0, a1;
         ld2a(WSB(e), (16 * nt) * 32, 32, a0, a1);
@@ -504,7 +564,7 @@ void stage(int wx, int wy, out MC xf[2]) {
 #ifdef RRL_H8
         xf[nt] = be[2 + nt];
 #else
-        coopMatLoad(xf[nt], WF, e + O_BE2 + 16 * nt, 0, CM);
+        LDF(xf[nt], e + O_BE2 + 16 * nt, 0)
 #endif
         MAA a0, a1;
         ld2a(WSB(e), O_WE2 + (16 * nt) * 32, 32, a0, a1);
@@ -565,7 +625,7 @@ void up_fused() {
     [[unroll]] for (int nl = 0; nl < 2; ++nl) {
         const int nt = 2 * int(wi) + nl;
         MC r[NW];
-        coopMatLoad(r[0], WF, ob_ + 16 * nt, 0, CM);
+        LDF(r[0], ob_ + 16 * nt, 0)
 #ifdef RRL_H8
         subgroupMemoryBarrierBuffer();
 #endif
@@ -573,10 +633,15 @@ void up_fused() {
         [[unroll]] for (int kc = 0; kc < 2; ++kc) {
             MAA a0, a1;
             ld2a(WSB(ow_), (16 * nt) * 64 + 32 * kc, 64, a0, a1);
+#if defined(OSR_MMA2) && NW == 2
+            MMA2(a0, bk[0][kc][0], bk[1][kc][0], r[0], r[1])
+            MMA2(a1, bk[0][kc][1], bk[1][kc][1], r[0], r[1])
+#else
             [[unroll]] for (int ct = 0; ct < NW; ++ct) {
                 r[ct] = coopMatMulAdd(a0, bk[ct][kc][0], r[ct]);
                 r[ct] = coopMatMulAdd(a1, bk[ct][kc][1], r[ct]);
             }
+#endif
         }
         [[unroll]] for (int ct = 0; ct < NW; ++ct) {
             const uint ob = (uint(16 * ct) + (lane & 15u)) * 128u + uint(32 * int(wi) + 16 * nl) + 8u * hb;
@@ -710,7 +775,7 @@ void main() {
             MC rb = rbs[nt];
 #else
             MC rb;
-            coopMatLoad(rb, WF, st + O_B1 + j0 + 16 * nt, 0, CM);
+            LDF(rb, st + O_B1 + j0 + 16 * nt, 0)
 #endif
             MAA a0, a1;
             ld2a(WS8, O_W1 + (j0 + 16 * nt) * C, C, a0, a1);
@@ -736,10 +801,15 @@ void main() {
         [[unroll]] for (int j = 0; j < JO; ++j) {
             MAA a0, a1;
             ld2a(WS8, O_W2 + (16 * j) * HID + j0, HID, a0, a1);
+#if defined(OSR_MMA2) && NW == 2
+            MMA2(a0, hw[2 * 0], hw[2 * 1], xw[2 * 0 + j], xw[2 * 1 + j])
+            MMA2(a1, hw[2 * 0 + 1], hw[2 * 1 + 1], xw[2 * 0 + j], xw[2 * 1 + j])
+#else
             [[unroll]] for (int n = 0; n < NW; ++n) {
                 xw[2 * n + j] = coopMatMulAdd(a0, hw[2 * n], xw[2 * n + j]);
                 xw[2 * n + j] = coopMatMulAdd(a1, hw[2 * n + 1], xw[2 * n + j]);
             }
+#endif
         }
     }
     [[unroll]] for (int n = 0; n < NW; ++n) {

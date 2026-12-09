@@ -10,7 +10,7 @@
 layout(local_size_x = 64) in;
 
 layout(push_constant) uniform PC {
-    uint64_t qkv, tab, out_;
+    OSR_PC0 uint64_t qkv; uint64_t tab, out_;
     int pw, X, linear_, pad;
 } p;
 

@@ -14,13 +14,20 @@
 #extension GL_EXT_shader_explicit_arithmetic_types : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
+#ifdef OSR_RDNA2   // RX 6000: f32 -> f16 to nearest even, as RDNA3 / RDNA4 do (gfx103x narrows toward zero by default)
+#extension GL_EXT_spirv_intrinsics : require
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4467], 4462, 16);
+#define OSR_PC0 layout(offset = 16)   // push dwords 0..2 unread: D3D12 cannot place them on RX 6000 (d3d12.cpp patch_elf)
+#else
+#define OSR_PC0
+#endif
 #extension GL_EXT_scalar_block_layout : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 layout(local_size_x = 16, local_size_y = 16) in;
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 8) buffer F16x4 { f16vec4 v[]; };
 layout(push_constant, scalar) uniform P {
-    uint64_t color;     // f16 rgba, render, row pitch `pitch` texels (mode 0)
+    OSR_PC0 uint64_t color;     // f16 rgba, render, row pitch `pitch` texels (mode 0)
     uint64_t part;      // f32 per workgroup of mode 0
     uint64_t expo;
     int pitch, rw, rh, w2, h2, nparts;

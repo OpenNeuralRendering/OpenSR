@@ -14,7 +14,7 @@ extern "C" {
 #endif
 
 #define OSR_ABI_VERSION 1
-#define OSR_RUNTIME_VERSION "0.1.1"
+#define OSR_RUNTIME_VERSION "0.1.2"
 
 enum OsrResult {
     OSR_OK = 0,
@@ -57,6 +57,8 @@ enum OsrCreateOptions {
     OSR_OPTION_GIVEN = 1u << 0,         // the bits below are the host's choice (else the environment decides)
     OSR_OPTION_FAST = 1u << 1,          // L / M fast profile (OSR_RRL_FAST=1)
     OSR_OPTION_FILTER_FAST = 1u << 2,   // L / M history filter: the earlier bilinear guess (OSR_RRL_FILTER=0)
+    OSR_OPTION_HISTORY_TEX = 1u << 3,   // with FILTER_FAST on RX 9000: the history in textures read through the hardware
+                                        // linear sampler (OSR_RRL_TEX=1); faster, not the same bits
 };
 
 enum OsrFrameFlags {
@@ -66,7 +68,7 @@ enum OsrFrameFlags {
 // D3D12: resource = ID3D12Resource*, state = its D3D12_RESOURCE_STATES while recorded (left as is; the runtime moves
 // it to COPY_SOURCE / COPY_DEST and back). Formats read: colour RGBA16F, R11G11B10F, RGBA32F, RGBA8, BGRA8, RGB10A2;
 // depth R32F / D32 / D24S8 / R16; motion RG16F / RG32F; exposure R32F / R16F 1x1. Output: RGBA16F, R11G11B10F,
-// RGBA32F, RGBA8, BGRA8, RGB10A2.
+// RGBA32F, RGBA8, BGRA8, RGB10A2, R9G9B9E5 (colour may be R9G9B9E5 too).
 // Vulkan: resource = const OsrVkImage*, state = its VkImageLayout.
 typedef struct OsrTexture {
     void* resource;

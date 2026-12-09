@@ -45,7 +45,7 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Hl
     uint64_t x16;       // f16 out, nw x nh x 16
     ivec2 corg, dorg, morg;   // VIEWS: texel of the game's textures at (0, 0) of the rects (their subrect origin)
 };
-layout(push_constant) uniform PC { uint64_t prm; } pc;
+layout(push_constant) uniform PC { OSR_PC0 uint64_t prm; } pc;
 
 #ifdef VIEWS
 vec3 color_at(HlInP P, int x, int y) { return texelFetch(hl_views[HL_V_COLOR], ivec2(x, y) + P.corg, 0).xyz; }

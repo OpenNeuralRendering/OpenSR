@@ -1,7 +1,8 @@
 # Third-party code in the runtime
 
 - `src/aco_pal.hpp`: adapted from DLSSNR-AMD `windows/src/core/nr_pal_binary.hpp`
-  (https://gitlab.com/mochizuki0323/DLSSNR-AMD), MIT License:
+  (https://gitlab.com/mochizuki0323/DLSSNR-AMD), and `src/split.cpp` / `src/split.hpp`: OpenRR's command-list split
+  (OpenNR-Denoiser `asi/src/rr_pe_d3d12split.*`), adapted from mochi / DLSSNR-AMD; MIT License:
 
 ```
 MIT License
