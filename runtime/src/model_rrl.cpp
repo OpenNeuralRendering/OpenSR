@@ -132,7 +132,8 @@ struct ModelRrl : Model {
         c.gpu->upload(c.B("wb"), blob.bytes.data(), blob.bytes.size());
         // the Vulkan device exists only when an ELF was missing from the cache: with a warm cache the E4M3 support
         // follows from an FP8 kernel ELF being there (the cache is per adapter and driver), else the device is made
-        fp8 = !c.rdna3 && !c.rdna2 && !getenv("OSR_NO_FP8") && (c.vkc ? c.vkc->fp8
+        // (Vulkan host: what the game's device was made with)
+        fp8 = !c.rdna3 && !c.rdna2 && !getenv("OSR_NO_FP8") && (c.gpu->host() ? c.gpu->vk_family() == 4 : c.vkc ? c.vkc->fp8
                                               : c.gpu->elf_cached(osr::u8::text(c.spv / "rrl_blk64_0f8.spv"), 32) || c.gpu->compiler().fp8);
         if (fp8) {   // byte i = E4M3 code of blob half i (the block kernels read the matrices from here)
             std::vector<uint8_t> w8((blob.bytes.size() / 2 + 255) & ~size_t(255), 0);
@@ -308,11 +309,15 @@ struct ModelRrl : Model {
             const bool earlier = (c.options & OSR_OPTION_GIVEN) ? (c.options & OSR_OPTION_FILTER_FAST) != 0
                                                                 : GetEnvironmentVariableA("OSR_RRL_FILTER", v, sizeof v) && v[0] == '0';
             blf = earlier ? "_b0" : "";
-            const bool t = (c.options & OSR_OPTION_GIVEN) ? (c.options & OSR_OPTION_HISTORY_TEX) != 0
-                                                          : GetEnvironmentVariableA("OSR_RRL_TEX", v, sizeof v) && v[0] == '1';
-            tex = t && !blf.empty() && c.views_ok && !c.rdna3;
-            c.log("history filter: %s%s", blf.empty() ? "RTX (measured)" : "fast (earlier guess)",
-                  tex ? ", history in textures (hardware sampler)" : t ? " (history textures: needs the fast filter, views and an RX 9000)" : "");
+            // history textures: on by default where they run (RX 9000, fast filter, D3D12 with views); OSR_RRL_TEX=0 turns
+            // them off whatever the host gave (diagnosis)
+            const bool env0 = GetEnvironmentVariableA("OSR_RRL_TEX", v, sizeof v) && v[0] == '0';
+            const bool t = !env0 && ((c.options & OSR_OPTION_GIVEN) ? (c.options & OSR_OPTION_HISTORY_TEX) != 0 : true);
+            tex = t && !blf.empty() && c.views_ok && !c.rdna3 && !c.gpu->vk();
+            const char* why = blf.empty() ? "the RTX history filter" : !c.views_ok ? "no views" : c.rdna3 ? "RX 7000" : c.gpu->vk() ? "Vulkan" : "";
+            c.log("history filter: %s%s%s%s", blf.empty() ? "RTX (measured)" : "fast (earlier guess)",
+                  tex ? ", history in textures (hardware sampler)" : t ? ", history in buffers (textures need the fast filter, views and an RX 9000 on D3D12: " : env0 ? ", history in buffers (OSR_RRL_TEX=0)" : ", history in buffers (turned off by the host)",
+                  !tex && t ? why : "", !tex && t ? ")" : "");
         }
         for (const char* n : {"mve", "hid0", "hid1", "ajab", "mvec"}) c.mk(n, R * 4);
         for (const char* n : {"hidp", "aniso"}) c.mk(n, R * 8);
@@ -347,6 +352,8 @@ struct ModelRrl : Model {
             k64(c, "rrl_feat" + ldr + blf + featx + (tex ? "_tv" : "_v"));
             k64(c, (P == 1 ? "rrl_post4" : "rrl_post3") + ldr + blf + featx + (tex ? "_tv" : "_v"));
             for (const char* s : {"_v", "_i_v", "_io_v"}) k64(c, "rrl_down" + ldr + featx + s);
+            if (!c.gpu->vk())
+                for (const char* s : {"_op_v", "_iop_v"}) k64(c, "rrl_down" + ldr + featx + s);
             if (ldr.empty()) c.K("rrl_expo_v");
         }
         if (hm) c.K(hmk());
@@ -579,9 +586,9 @@ struct ModelRrl : Model {
             p.f1(88, blob.gate), p.f1(92, blob.k_scale), p.f1(96, blob.k_tanh);
             p.i(100, {int(c.opitch)});
             p.i(296, {int(prw), int(prh), (c.flags & OSR_CREATE_MV_LOW_RES) ? 0 : 1});
-            // other output formats: rrl_down stores the game's format into raw_out (no osr_pack pass)
-            c.out_packed = c.ofmt != F_RGBA16F;
-            if (c.out_packed) p.i(308, {int(c.ofmt), int(pitch_of(c.ow, c.ofmt))});
+            // other output formats: rrl_down stores the game's format into raw_out
+            const bool pk = c.ofmt != F_RGBA16F;
+            if (pk) p.i(308, {int(c.ofmt), int(pitch_of(c.ow, c.ofmt))});
             if (c.direct_out) p.i(316, {int(fr.output.x), int(fr.output.y)});   // rrl_down*_v: stored at the subrect
             if (c.direct_in) p.i(324, {int(fr.color.x), int(fr.color.y), int(fr.depth.x), int(fr.depth.y), int(fr.motion.x), int(fr.motion.y)});
             const uint64_t e = c.B("expo2").addr;
@@ -589,7 +596,7 @@ struct ModelRrl : Model {
                                   c.B("lum").addr, c.B(mvd[cur]).addr, c.B(mvd[prv]).addr, c.B("mve").addr, c.B("mvn").addr,
                                   c.B("dsh").addr, c.B(hid[cur]).addr, c.B(hid[prv]).addr, c.B("feat").addr, c.B("hidp").addr,
                                   P == 1 || fp8 ? 0 : c.B("u0").addr, c.B("aniso").addr, c.B("ajab").addr, c.B("mvec").addr,
-                                  c.B(ih[cur]).addr, c.B(ih[prv]).addr, c.B("ohr").addr, c.B(c.out_packed ? "raw_out" : "out").addr};
+                                  c.B(ih[cur]).addr, c.B(ih[prv]).addr, c.B("ohr").addr, c.B(pk && !c.direct_out ? "raw_out" : "out").addr};
             for (size_t i = 0; i < std::size(a); ++i) p.a(uint32_t(104 + 8 * i), a[i]);
         }
         const PC fb = PC().a(c.slot_addr(slot));
@@ -678,7 +685,11 @@ void ModelRrl::expo_dispatch(OsrContext& c, const PC& fb, uint32_t rw, uint32_t 
     c.run(n, 1, 2, fb);
 }
 void ModelRrl::post_dispatch(OsrContext& c, const PC& fb) { run64(c, (P == 1 ? "rrl_post4" : "rrl_post3") + ldr + blf + featx + vs(c), gdiv(Wi, 16), gdiv(Hi, 32), fb); }
-void ModelRrl::down_dispatch(OsrContext& c, const PC& fb) { run64(c, "rrl_down" + ldr + featx + (c.direct_in ? (c.direct_out ? "_io_v" : "_i_v") : c.direct_out ? "_v" : ""), gdiv(c.ow, 16), gdiv(c.oh, 16), fb); }
+void ModelRrl::down_dispatch(OsrContext& c, const PC& fb) { 
+    // a game texture of another format than rgba16f: *_op_v / *_iop_v (OsrContext::plan_views)
+    const bool pk = c.direct_out && c.ofmt != F_RGBA16F;
+    run64(c, "rrl_down" + ldr + featx + (c.direct_in ? (pk ? "_iop_v" : c.direct_out ? "_io_v" : "_i_v") : pk ? "_op_v" : c.direct_out ? "_v" : ""), gdiv(c.ow, 16), gdiv(c.oh, 16), fb);
+}
 
 }  // namespace
 

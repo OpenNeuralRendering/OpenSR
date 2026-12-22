@@ -76,6 +76,9 @@ layout(set = 0, binding = 1) uniform writeonly image2D rrl_outs[8];
 layout(set = 0, binding = 2) uniform sampler rrl_lin_clamp;
 #else
 layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D rrl_outs[2];
+#ifdef OPACK
+layout(set = 0, binding = 1) uniform writeonly image2D rrl_outs_p[2];   // the same UAVs, f32 data (osr_pack_value)
+#endif
 #endif
 #endif
 

@@ -5,21 +5,24 @@
 O OpenSR roda as redes do DLSS Super Resolution da NVIDIA (presets K, L e M) em placas AMD Radeon RX 9000 (RDNA4), com
 kernels escritos do zero. É o runtime de Super Resolution do projeto OpenNR: quando um jogo pede DLSS Super
 Resolution, o OptiScaler entrega o quadro ao OpenSR. Placas RX 7000 e gráficos integrados RDNA3 / RDNA 3.5 são
-experimentais.
+experimentais, assim como as placas RX 6000 com o preset K e o Linux pelo Proton.
 
-**Estado:** 0.1.2, lançado em 08/12/2026.
+**Estado:** 0.1.3, lançado em 21/12/2026.
 
 Copyright (c) 2026 OpenNR. Licença: GPL-3.0-or-later (veja [Licença](#licença)).
 
-Discord: <https://discord.gg/wYhvS3JSHM> · Ko-fi: <https://ko-fi.com/T6T213OVFE>
+Discord: <https://discord.gg/2Tvt9KNWTt> · Ko-fi: <https://ko-fi.com/T6T213OVFE>
 
 ## Requisitos
 
 - **Placa**: uma RX 9000 (RDNA4). Placas RX 7000 e gráficos RDNA3 / RDNA 3.5 são experimentais, com um conjunto de
   kernels próprio (`opensr-gfx11\`); deram imagem correta em quatro máquinas (duas RX 7900 XTX, uma RX 7800 XT e uma
-  Radeon 8060S). RX 6000 e placas mais antigas não são suportadas.
-- **Driver**: um driver AMD Adrenalin atual. Ainda não há versão mínima definida.
-- **Jogo**: um jogo D3D12 com DLSS Super Resolution.
+  Radeon 8060S). As RX 6000 (RDNA2) são experimentais e só com o preset K, também com um conjunto de kernels próprio
+  (`opensr-gfx103\`); uma RX 6800 deu imagem correta no kit de teste, e nenhuma RX 6000 rodou num jogo ainda. Gráficos
+  integrados RDNA2 e placas mais antigas não são suportados.
+- **Driver**: um driver AMD Adrenalin atual. Ainda não há versão mínima definida. No Linux, o RADV do Mesa: veja
+  [OpenNR no Linux](https://github.com/MatheusFerreiraS/OpenNR-OptiScaler/blob/dlss-neural-rendering/docs/LINUX.pt-BR.md).
+- **Jogo**: um jogo D3D12 ou Vulkan com DLSS Super Resolution (Vulkan só pelo OptiScaler do OpenNR, experimental).
 - **Arquivo da NVIDIA**: `nvngx_dlss.dll` 310.5.3 ou mais novo, para K, L e M (310.2.1 e 310.3.0 só têm o K; 310.1 e
   2.x são recusados). O OpenSR lê os pesos da rede desse arquivo, no PC do jogador, quando o jogo abre. A maioria dos
   jogos recentes já traz esse arquivo. Este projeto não distribui nenhum arquivo da NVIDIA. Existem várias compilações
@@ -30,7 +33,8 @@ Discord: <https://discord.gg/wYhvS3JSHM> · Ko-fi: <https://ko-fi.com/T6T213OVFE
 ### No OptiScaler OpenNR
 
 O OpenSR vem embutido no [fork OpenNR do OptiScaler](https://github.com/MatheusFerreiraS/OpenNR-OptiScaler). Coloque o
-`OpenSrRuntime.dll` e a pasta `opensr\` ao lado do OptiScaler (a RX 7000 também precisa de `opensr-gfx11\`) e, no
+`OpenSrRuntime.dll` e a pasta `opensr\` ao lado do OptiScaler (a RX 7000 também precisa de `opensr-gfx11\`, e a RX 6000 de
+`opensr-gfx103\`) e, no
 `OptiScaler.ini`:
 
 ```
@@ -44,6 +48,16 @@ O OpenSR também aparece na lista de upscalers do menu do Insert, com um cartão
 a de saída, erro), o jogo recebe o FSR pelo resto da sessão.
 
 ### Como plugin do OptiScaler oficial
+
+São dois plugins. Use o da sua versão do OptiScaler.
+
+**OptiScaler 0.10 (as versões nightly com a API de plugins): `opensr-amd.asi`**, escrito pelo TheAutomatic. Ele traz o
+runtime dentro e acrescenta uma aba OpenSR em PLUGINS no menu do OptiScaler.
+
+1. Copie `OptiScaler\plugins\opensr-amd.asi` e a pasta `opensr-amd\` para o lado do OptiScaler, mantendo as pastas.
+2. No `OptiScaler.ini`: `[Plugins] LoadAsiPlugins=true` e `[Upscalers] Dx12Upscaler=OpenSR`.
+
+**OptiScaler 0.9.5 e anteriores: `OpenSR.asi`**, o plugin das versões passadas. O resto desta seção é sobre ele.
 
 O `OpenSR.asi` funciona com o OptiScaler oficial (testado com o 0.9.5). No nosso fork o plugin se desliga sozinho,
 porque o OpenSR já vem embutido.
@@ -79,6 +93,9 @@ Tempo de GPU por quadro, RX 9070 XT, fora de jogo:
 
 No Cyberpunk 2077 em 1080p Quality, na mesma placa (ray tracing desligado), o painel mostrou K 0,76 ms, L 1,75 ms, M 1,25 ms.
 
+A 0.1.3 na mesma placa, 1080p Quality, fora de jogo: K 0,71 ms, L 1,73 ms, M 1,17 ms. O L e o M guardam o histórico
+em texturas nela por padrão (veja [Como funciona](#como-funciona)).
+
 RX 7000 e RDNA 3.5, fora de jogo (kit de teste 2.0 rodado por jogadores, L e M com o perfil rápido):
 
 | | M 1080p Quality | M 1440p Quality | M 1080p DLAA | L 1080p Quality | L 1440p Quality | L 1080p DLAA |
@@ -93,25 +110,32 @@ kit anterior: RX 7900 XTX 0,77-0,82 ms, RX 7800 XT 1,26-1,31 ms, Radeon 8060S 2,
 
 Na RX 7000 os tempos do L e do M são o limite da placa (sem FP8, instruções de matriz mais lentas).
 
+RX 6000, fora de jogo (RX 6800 com os ajustes de fábrica, kit de teste 10 rodado por um jogador): K em 1080p Quality
+3,80 ms, em 1440p Quality 6,56 ms.
+
 Qualidade contra a saída da própria NVIDIA (capturada numa placa RTX série 50), PSNR médio numa sequência com
 histórico, opções padrão:
 
 | | Quality | Balanced | Performance | DLAA |
 |---|---|---|---|---|
-| K | 65,50 dB | 64,88 dB | 62,80 dB | 66,46 dB |
-| L | 51,32 dB | 50,52 dB | 49,51 dB | 52,59 dB |
-| M | 49,94 dB | 48,84 dB | 47,64 dB | 51,74 dB |
+| K | 68,39 dB | 68,23 dB | 67,42 dB | 68,84 dB |
+| L | 51,70 dB | 51,11 dB | 50,01 dB | 53,19 dB |
+| M | 50,36 dB | 49,41 dB | 48,15 dB | 52,02 dB |
 
 ## Como funciona
 
 - O runtime lê os pesos da rede do `nvngx_dlss.dll` do jogador quando abre. Ele os acha pelas seções do arquivo e,
   quando a disposição é outra, pelo conteúdo de cada tensor (SHA-256).
 - Os kernels são shaders de computação GLSL nossos, compilados para SPIR-V. Rodam no próprio dispositivo D3D12 do jogo
-  e são gravados na command list do jogo.
+  e são gravados na command list do jogo. Num jogo Vulkan rodam no próprio dispositivo Vulkan do jogo (o OptiScaler
+  acrescenta o que eles precisam quando o jogo o cria) e são gravados no command buffer do jogo; ali as entradas e a
+  saída sempre são copiadas, cerca de 0,05 ms a mais por quadro em 1080p Quality numa RX 9070 XT.
 - Os kernels leem direto as texturas de cor, profundidade e movimento do jogo quando o formato permite (cor RGBA16F ou
   R11G11B10F; profundidade R32F, D32F, D32S8 ou R16F; movimento RG16F, RG32F ou RGBA16F). Os outros formatos (cor de 8 e
   10 bits, profundidade D24 ou de 16 bits) passam antes por uma cópia de conversão. Com o movimento em RGBA16F (Cyberpunk
   2077 com ray tracing), ler direto economiza de 0,04 a 0,08 ms por quadro em 1080p Quality numa RX 9070 XT.
+- Na RX 9000, em jogos D3D12, o L e o M guardam o histórico em texturas lidas pelo amostrador da placa: 4 a 10% menos
+  tempo de GPU, mesma qualidade. `[OpenSR] HistoryTexture=false` (ou `OSR_RRL_TEX=0`) o deixa em buffers, para diagnóstico.
 - Na RX 9000, L e M usam instruções de matriz em FP8. Alguns kernels podem usar código de máquina gerado antes pelo
   compilador ACO do Mesa (lista em `opensr\aco\aco.txt`); sem ele, vale o compilador do driver.
 
@@ -134,12 +158,18 @@ cmake --build out/rt/build --config Release
 
 Depois disso, `out\rt\build\stage\` tem o `OpenSrRuntime.dll`, a pasta `opensr\` e o `plugins\OpenSR.asi`. A interface
 C está em `runtime\include\opensr_api.h`. Os kernels da RX 7000 saem de um segundo build com `-DOSR_GFX11=ON`, que
-grava `stage\opensr-gfx11\`.
+grava `stage\opensr-gfx11\`, e os da RX 6000 de um terceiro com `-DOSR_RDNA2=ON`, que grava `stage\opensr-gfx103\`.
 
 ## Limites conhecidos
 
-- Só D3D12. Jogos Vulkan e D3D11 não são suportados.
+- Só D3D12 e Vulkan. Jogos D3D11 não são suportados. Nos jogos Vulkan o dispositivo é preparado quando o jogo o cria:
+  o OpenSR só aparece num jogo Vulkan aberto com o OptiScaler já instalado, e `[OpenSR] Enabled=true` é necessário em
+  jogos cuja instância Vulkan é mais antiga que 1.3. O Vulkan é experimental: no Red Dead Redemption 2, o único jogo
+  testado, a imagem saiu certa, mas o OpenSR levou várias vezes o tempo do D3D12, e a causa ainda não é conhecida. O
+  OpenNR Installer só oferece o OpenSR em jogos D3D12.
 - O OpenSR não é usado quando a resolução de render é maior que a de saída.
+- RX 6000: só o preset K; o L e o M são lentos demais nela.
+- Linux: só a RX 9070 XT foi testada.
 - Com o plugin no OptiScaler oficial, o OptiScaler não vê o upscaling enquanto o OpenSR roda: a escala de saída, a
   nitidez RCAS, a troca de upscaler pelo menu e a geração de quadros alimentada pelo upscaler não valem, e o menu do
   OptiScaler mostra "Please select DLSS or XeSS...". Use a barra lateral do OpenSR.
@@ -158,8 +188,11 @@ grava `stage\opensr-gfx11\`.
 - mochizuki0323 ([DLSSNR-AMD](https://gitlab.com/mochizuki0323/DLSSNR-AMD)): o carregador ACO em que o
   `runtime\src\aco_pal.hpp` se baseia.
 - TheAutomatic (OpenRR-ASI): a barra lateral do plugin é adaptada do menu
-  dele.
-- Os jogadores que rodaram os kits de teste da RX 7000.
+  dele, e o histórico em texturas do L e do M vem do trabalho dele no OpenSR.
+- Emion: os testes dos kernels da RX 6000 numa RX 6900 XT de verdade.
+- j0nsh1n ([rdna4-study](https://github.com/j0nsh1n/rdna4-study)): a pesquisa sobre RDNA 4 e FP8 por trás de vários
+  kernels da RX 9000.
+- Os jogadores que rodaram os kits de teste da RX 7000, da RX 6000 e do Linux.
 
 ## Licença
 
@@ -169,7 +202,7 @@ O OpenSR é software livre sob a GNU General Public License, versão 3 ou (a seu
 (GPL-3.0-or-later). O texto completo está em [`LICENSE`](LICENSE). As partes de terceiros seguem as próprias licenças,
 listadas em [`THIRD_PARTY.md`](THIRD_PARTY.md).
 
-mochizuki0323 e TheAutomatic também podem usar este código sob a licença MIT: veja [`MIT-PERMISSION.md`](MIT-PERMISSION.md).
+mochizuki0323, TheAutomatic e PotterSkxawng também podem usar este código sob a licença MIT: veja [`MIT-PERMISSION.md`](MIT-PERMISSION.md).
 
 Os builds de teste distribuídos antes desta mudança saíram sob a licença MIT e continuam sob ela.
 

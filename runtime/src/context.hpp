@@ -25,7 +25,8 @@
 
 namespace osr {
 
-enum Fmt { F_NONE = 0, F_RGBA8 = 1, F_BGRA8, F_RGB10A2, F_RGBA16F, F_RG16F, F_RG32F, F_R32F, F_R16F, F_R16, F_R11G11B10F, F_RGBA32F, F_D24, F_RGB9E5 };
+enum Fmt { F_NONE = 0, F_RGBA8 = 1, F_BGRA8, F_RGB10A2, F_RGBA16F, F_RG16F, F_RG32F, F_R32F, F_R16F, F_R16, F_R11G11B10F, F_RGBA32F, F_D24, F_RGB9E5,
+           F_RGBA8_SRGB, F_BGRA8_SRGB };   // these two: output only, stored sRGB-encoded
 Fmt fmt_of(DXGI_FORMAT f);
 uint32_t bpp(Fmt f);
 inline uint32_t pitch_of(uint32_t w, Fmt f) { return (w * bpp(f) + 255u) & ~255u; }
@@ -104,10 +105,9 @@ struct OsrContext {
     bool rdna2 = false;   // spv holds the RX 6000 kernels, no matrix instructions (marker rdna2.txt, CMake OSR_RDNA2)
     uint32_t mw = 0, mh = 0, ow = 0, oh = 0, nw = 0, nh = 0, opitch = 0, flags = 0;
     uint32_t options = 0;   // OsrCreateOptions; without OSR_OPTION_GIVEN the environment decides
-    // this frame's output format; a model that stores it itself into "raw_out" (rows of pitch_of bytes) sets
-    // out_packed in evaluate() and the osr_pack pass is skipped
+    // this frame's output format: other than rgba16f, the model's output kernel stores it into "raw_out" (rows of
+    // pitch_of bytes), which is copied into the game's texture
     Fmt ofmt = F_RGBA16F;
-    bool out_packed = false;
     bool weights_by_content = false;   // the DLL is another build of 310.9.16 (dll_find.cpp)
     bool views_ok = false;                       // the model's *_v kernels may run (create-time check passed)
     bool direct_in = false, direct_out = false;  // this frame: inputs read through views, output stored through one
@@ -150,6 +150,8 @@ struct OsrContext {
 
     void create(const OsrCreateInfo& ci);
     void evaluate(const OsrFrame& fr, ID3D12GraphicsCommandList* cl);
+    void evaluate_vk(const OsrFrame& fr, void* cmd);   // Vulkan host: into the game's command buffer, inputs and output copied
+    void timing();   // the timestamps of the frame recorded kSlots - 1 ago
     void ingest(const OsrTexture& t, const char* raw, const char* dst, int mode, uint32_t w, uint32_t h, float scale = 1.0f);
     std::string check_views();
     void plan_views(const OsrFrame& fr, std::vector<D3D12_RESOURCE_BARRIER>& back);

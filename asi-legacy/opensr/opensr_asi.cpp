@@ -31,7 +31,7 @@ using namespace onr_asi;
 
 namespace {
 
-constexpr const char* kVersion = "0.3.2-asi";
+constexpr const char* kVersion = "0.3.3-asi";
 
 const char* kDefaultIni =
     "; OpenSR plugin for OptiScaler (DLSS Super Resolution presets K / L / M on AMD RX 9000 and RX 7000).\r\n"
@@ -45,15 +45,15 @@ const char* kDefaultIni =
     "Active=true\r\n"
     "\r\n"
     "[OpenSR]\r\n"
-    "; K, L, M, or auto (the preset the game asks for when it is K, L or M; otherwise K)\r\n"
+    "; K, L, M, or auto (the preset the game asks for when it is K, L or M; otherwise K). RX 6000: K only\r\n"
     "Preset=auto\r\n"
     "; L / M fast profile (faster, a little softer); false = the exact profile\r\n"
     "Fast=true\r\n"
     "; L / M history filter as the RTX does it (true, slower) or the cheaper earlier filter (false)\r\n"
     "HistoryFilter=false\r\n"
-    "; experimental, RX 9000 with HistoryFilter=false: the history read through the texture filter (faster, not\r\n"
-    "; the same image)\r\n"
-    "HistoryTexture=false\r\n"
+    "; RX 9000 with HistoryFilter=false: the history read through the texture filter (faster, not the same bits);\r\n"
+    "; false = the history in buffers\r\n"
+    "HistoryTexture=true\r\n"
     "; auto (the game's flag, or [InitFlags] AutoExposure of OptiScaler.ini), true (always compute exposure),\r\n"
     "; false (use the game's exposure texture)\r\n"
     "AutoExposure=auto\r\n"
@@ -83,7 +83,7 @@ const char* kDefaultIni =
     "Enabled=true\r\n";
 
 struct Settings {
-    bool history_tex = false;   // [OpenSR] HistoryTexture
+    bool history_tex = true;    // [OpenSR] HistoryTexture
     int auto_exposure = -1;   // -1 the game's flag ([InitFlags] AutoExposure of OptiScaler.ini first)
     int toggle_key = 0;
     std::wstring dlss_override;
@@ -308,7 +308,12 @@ bool open(Ctx& c, ID3D12Device* dev, const ngx::Parameter* p, void*& out, uint32
     ci.options = OSR_OPTION_GIVEN | (fast ? OSR_OPTION_FAST : 0) | (rtx_filter ? 0 : OSR_OPTION_FILTER_FAST) |
                  (g_set.history_tex ? OSR_OPTION_HISTORY_TEX : 0);
     out = nullptr;
-    const int32_t rc = g_api.Create(&ci, &out);
+    int32_t rc = g_api.Create(&ci, &out);
+    if (rc == OSR_INVALID_ARGUMENT && preset != OSR_PRESET_K && runtime_error().find("preset K only") != std::string::npos) {
+        log("preset %s: %s, K instead", preset_name(preset), runtime_error().c_str());
+        preset = ci.preset = OSR_PRESET_K;
+        rc = g_api.Create(&ci, &out);
+    }
     if (rc == OSR_OK && out) return true;
     why = "Create: " + runtime_error();
     // a refusal of these inputs (LDR colour, display-size motion vectors on a preset without them, sizes) is this
@@ -564,7 +569,7 @@ bool start(const Host& h) {
     const std::string ae = ini_string("OpenSR", "AutoExposure", "auto");
     g_set.auto_exposure = ae == "true" ? 1 : ae == "false" ? 0 : -1;
     g_set.toggle_key = parse_key(ini_string("OpenSR", "ToggleKey", "Ctrl+F11"));
-    g_set.history_tex = ini_string("OpenSR", "HistoryTexture", "false") == "true";
+    g_set.history_tex = ini_string("OpenSR", "HistoryTexture", "true") != "false";
     const std::string dp = ini_string("OpenSR", "DlssPath", "");
     g_set.dlss_override = widen(dp.c_str());
     log("settings: preset %s, fast %s, RTX history filter %s, auto exposure %s, toggle key %s, data %s", ui::option_word(g_opt_preset).c_str(),

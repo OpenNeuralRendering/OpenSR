@@ -6,7 +6,8 @@
 //   host variations (same output expected): --pad N (every texture N texels larger, the frame in a subrect at (N, N)),
 //   --states (inputs in PIXEL_SHADER_RESOURCE / DEPTH_READ, output in COMMON), --maxr W H (context maximum above the
 //   render size), --c11 (colour R11G11B10F: other bits), --c9e5 (colour R9G9B9E5_SHAREDEXP), --c9e5ref (the same values
-//   in an RGBA16F texture, alpha 1: the two must give the same output), --d32 (depth D32_FLOAT); --srgb: LDR colour c / (1 + c)
+//   in an RGBA16F texture, alpha 1: the two must give the same output), --d32 (depth D32_FLOAT), --dfmt N (a depth-stencil
+//   texture of DXGI format N); --srgb: LDR colour c / (1 + c)
 //   sRGB-encoded into an R8G8B8A8_UNORM_SRGB texture, --srgbref: the same bytes decoded (f16 of the exact curve) in an
 //   RGBA16F texture (the two must give the same output)
 //   dynamic resolution: --down W H (every frame rendered at W x H: the kit frame sampled at the nearest texel, motion
@@ -20,12 +21,15 @@
 //   (the same halves as without it, or as --mv16 with --mvhi) in an R16G16B16A16_FLOAT texture, NaN / inf / denormals in
 //   blue and alpha (what a game leaves there; same output expected); --badout: the
 //   output box one texel past the texture (Evaluate must refuse it); --ofmt F: output texture 1 RGBA8, 2 BGRA8,
-//   3 RGB10A2, 10 R11G11B10F, 11 RGBA32F, 13 R9G9B9E5 (no UAV; frames written as f%04d.raw, rows of the format's texels)
+//   3 RGB10A2, 10 R11G11B10F, 11 RGBA32F, 13 R9G9B9E5, 14 RGBA8_SRGB, 15 BGRA8_SRGB (13-15 no UAV; frames written as f%04d.raw, rows of the format's texels)
 //   --cfmt F: colour texture in DXGI format F with 8-byte texels (11 = R16G16B16A16_UNORM: Evaluate must refuse it);
 //   --failok: a refused frame is reported and its list still submitted (with OSR_VAL_D3D12_DEBUG: the list left balanced)
 //   --cycle N: the kit has N frames, read back and forth (0..N-1, N-2..1, ...) for runs longer than the kit (drift)
 //   --cycles N: after the run, N times a new context made, the old one destroyed and 2 frames on the new one; the
 //   process's private bytes, handles and local video memory printed after each (leaks)
+//   --dropcheck N: the process's first N dispatches are not recorded (nothing more runs on the GPU for it), so the runtime's
+//   first N pipeline checks read a wrong output: 1 = the PSOs without our root signature take over (same output expected),
+//   2 = those fail too and Create must refuse, as it would with a layer or a driver that breaks them
 //   osr_rt_validate --gen <dir> <rw> <rh> <frames>: writes a synthetic kit sequence (gen_kit below)
 //   osr_rt_validate --score <out dir> <ref dir> <ow> <oh> <frames> [mk]: compares written frames with references (score below)
 //   osr_rt_validate --check <nvngx_dlss.dll>: whether the runtime takes that DLL's weights (check_dll below)
@@ -406,11 +410,12 @@ static int score(const std::string& od, const std::string& rd, uint32_t ow, uint
             ++bad;
             continue;
         }
-        uint64_t h = 1469598103934665603ull, nonfin = 0;
+        uint64_t h = 1469598103934665603ull, nonfin = 0, black = 0;
         for (uint16_t v : px) {
             h = (h ^ (v & 255)) * 1099511628211ull, h = (h ^ (v >> 8)) * 1099511628211ull;
             nonfin += (v & 0x7C00) == 0x7C00;
         }
+        for (size_t i = 0; i < px.size(); i += 4) black += !((px[i] | px[i + 1] | px[i + 2]) & 0x7FFF);
         std::vector<float> blk(size_t(bw) * bh * 3, 0.0f);
         for (uint32_t y = 0; y < bh * 32; ++y)
             for (uint32_t x = 0; x < bw * 32; ++x)
@@ -431,7 +436,7 @@ static int score(const std::string& od, const std::string& rd, uint32_t ow, uint
         std::vector<uint16_t> rc(crop.size());
         if (!r.read(reinterpret_cast<char*>(&rh_), 8) || !r.read(reinterpret_cast<char*>(rb.data()), std::streamsize(rb.size() * 4)) ||
             !r.read(reinterpret_cast<char*>(rc.data()), std::streamsize(rc.size() * 2))) {
-            printf("frame %d: no reference, nonfinite %llu\n", f, (unsigned long long)nonfin);
+            printf("frame %d: no reference, nonfinite %llu, black %llu\n", f, (unsigned long long)nonfin, (unsigned long long)black);
             bad += nonfin != 0;
             continue;
         }
@@ -441,13 +446,47 @@ static int score(const std::string& od, const std::string& rd, uint32_t ow, uint
         for (size_t i = 0; i < rb.size(); ++i) eb += (double(blk[i]) - rb[i]) * (double(blk[i]) - rb[i]);
         auto db = [](double e, size_t n) { return e == 0 ? 999.0 : 10.0 * std::log10(double(n) / e); };
         const double pc = db(ec, size_t(C) * C * 3), pb = db(eb, rb.size());
-        if (h == rh_) printf("frame %d: identical, nonfinite %llu, hash %016llx\n", f, (unsigned long long)nonfin, (unsigned long long)h);
-        else printf("frame %d: centre %.2f dB, blocks %.2f dB, nonfinite %llu, hash %016llx (reference %016llx)\n", f, pc, pb,
-                    (unsigned long long)nonfin, (unsigned long long)h, (unsigned long long)rh_);
+        if (h == rh_) printf("frame %d: identical, nonfinite %llu, black %llu, hash %016llx\n", f, (unsigned long long)nonfin, (unsigned long long)black, (unsigned long long)h);
+        else printf("frame %d: centre %.2f dB, blocks %.2f dB, nonfinite %llu, black %llu, hash %016llx (reference %016llx)\n", f, pc, pb,
+                    (unsigned long long)nonfin, (unsigned long long)black, (unsigned long long)h, (unsigned long long)rh_);
         bad += nonfin != 0;
     }
     if (mk) printf("references written to %s\n", rd.c_str());
     return bad ? 3 : 0;
+}
+
+// --srgbout <dir> <f16 dir> <ow> <oh> <frames> <14|15>: the frames of an sRGB output texture (--ofmt 14 / 15) against the
+// sRGB encoding of the rgba16f frames of the same run: the largest difference in 8-bit steps, exit 3 above 1
+static int srgb_check(const std::string& od, const std::string& fd, uint32_t ow, uint32_t oh, int nf, int fmt) {
+    int bad = 0;
+    for (int f = 0; f < nf; ++f) {
+        char n[32];
+        snprintf(n, sizeof n, "/f%04d", f);
+        std::vector<uint8_t> a(size_t(ow) * oh * 4);
+        std::vector<uint16_t> b(a.size());
+        std::ifstream ia(od + n + ".raw", std::ios::binary), ib(fd + n + ".rgba16f", std::ios::binary);
+        if (!ia.read(reinterpret_cast<char*>(a.data()), std::streamsize(a.size())) || !ib.read(reinterpret_cast<char*>(b.data()), std::streamsize(b.size() * 2))) {
+            printf("frame %d: MISSING\n", f), ++bad;
+            continue;
+        }
+        double mx = 0;
+        for (size_t i = 0; i < a.size(); ++i) {
+            const size_t k = i % 4;
+            const double c = std::clamp(double(DirectX_h2f(b[i])), 0.0, 1.0);
+            const double e = k == 3 ? c : c <= 0.0031308 ? 12.92 * c : 1.055 * std::pow(c, 1.0 / 2.4) - 0.055;
+            mx = std::max(mx, std::abs(e * 255.0 - a[fmt == 15 && k != 3 ? i - k + 2 - k : i]));
+        }
+        printf("frame %d: largest difference %.2f steps\n", f, mx);
+        bad += !(mx <= 1.0);
+    }
+    return bad ? 3 : 0;
+}
+
+// an argument or environment value (ANSI) as the runtime's paths
+static std::wstring wide(const char* s) {
+    std::wstring w(strlen(s), L'\0');
+    w.resize(size_t(MultiByteToWideChar(CP_ACP, 0, s, int(strlen(s)), w.data(), int(w.size()))));
+    return w;
 }
 
 // --check <nvngx_dlss.dll>: a context of each preset (K, L, M) created and destroyed on the AMD adapter, as the kit's
@@ -459,7 +498,7 @@ static int check_dll(const char* path) {
         h.init();
         OsrApi api{};
         if (OsrGetApi(OSR_ABI_VERSION, &api) != OSR_OK) throw std::runtime_error("OsrGetApi");
-        const std::wstring dll(path, path + strlen(path));
+        const std::wstring dll = wide(path);
         std::wstring cache_env, data_env;
         int bad = 0;
         for (const char* p : {"K", "L", "M"}) {
@@ -471,8 +510,8 @@ static int check_dll(const char* path) {
             ci.d3d12_device = h.dev;
             ci.max_render_width = 1280, ci.max_render_height = 720, ci.output_width = 1920, ci.output_height = 1080;
             ci.dlss_path = dll.c_str();
-            if (const char* ce = getenv("OSR_CACHE")) cache_env.assign(ce, ce + strlen(ce)), ci.cache_dir = cache_env.c_str();
-            if (const char* de = getenv("OSR_DATA")) data_env.assign(de, de + strlen(de)), ci.data_dir = data_env.c_str();
+            if (const char* ce = getenv("OSR_CACHE")) cache_env = wide(ce), ci.cache_dir = cache_env.c_str();
+            if (const char* de = getenv("OSR_DATA")) data_env = wide(de), ci.data_dir = data_env.c_str();
             void* ctx = nullptr;
             if (api.Create(&ci, &ctx) == OSR_OK) {
                 OsrInfo inf{};
@@ -484,7 +523,7 @@ static int check_dll(const char* path) {
                 char e[512];
                 api.GetLastError(e, sizeof e);
                 printf("preset %s: refused: %s\n", p, e);
-                ++bad;
+                bad += !strstr(e, "preset K only");   // the RX 6000 set runs K alone: L / M refused by design
             }
         }
         h.debug_report();
@@ -495,10 +534,26 @@ static int check_dll(const char* path) {
     }
 }
 
+// --dropcheck: Dispatch in the command lists' vtable (slot 14) returns without recording for the first n calls
+static int g_drop = 0;
+static void(STDMETHODCALLTYPE* g_dispatch)(ID3D12GraphicsCommandList*, UINT, UINT, UINT) = nullptr;
+static void STDMETHODCALLTYPE drop_dispatch(ID3D12GraphicsCommandList* l, UINT x, UINT y, UINT z) {
+    if (g_drop > 0) return void((--g_drop, printf("dispatch %u x %u x %u dropped\n", x, y, z)));
+    g_dispatch(l, x, y, z);
+}
+static void drop_dispatches(ID3D12GraphicsCommandList* l, int n) {
+    auto** slot = &(*reinterpret_cast<decltype(g_dispatch)**>(l))[14];
+    DWORD old = 0;
+    if (!VirtualProtect(slot, sizeof *slot, PAGE_READWRITE, &old)) throw std::runtime_error("--dropcheck: VirtualProtect");
+    g_drop = n, g_dispatch = *slot, *slot = drop_dispatch;
+    VirtualProtect(slot, sizeof *slot, old, &old);
+}
+
 int main(int argc, char** argv) {
     if (argc >= 3 && !strcmp(argv[1], "--check")) return check_dll(argv[2]);
     if (argc >= 7 && !strcmp(argv[1], "--score"))
         return score(argv[2], argv[3], atoi(argv[4]), atoi(argv[5]), atoi(argv[6]), argc > 7 && !strcmp(argv[7], "mk"));
+    if (argc >= 8 && !strcmp(argv[1], "--srgbout")) return srgb_check(argv[2], argv[3], atoi(argv[4]), atoi(argv[5]), atoi(argv[6]), atoi(argv[7]));
     if (argc >= 6 && !strcmp(argv[1], "--gen")) {
         try {
             return gen_kit(argv[2], atoi(argv[3]), atoi(argv[4]), atoi(argv[5]));
@@ -518,11 +573,13 @@ int main(int argc, char** argv) {
         int loop = 0;
         bool depthreg = false, mvhi = false, nodepth = false, ldr = false, ae = false, states = false, c11 = false, d32 = false, c9e5 = false, c9e5ref = false;
         bool srgb = false, srgbref = false, recreate = false, mv16 = false, mv64 = false, badout = false, failok = false;
-        int ofmt = 0, cfmt = 0, failed = 0;
+        int ofmt = 0, cfmt = 0, dfmt = DXGI_FORMAT_D32_FLOAT, failed = 0;
         uint32_t pad = 0, mxw = 0, mxh = 0, dw = 0, dh = 0;
         bool drs = false;
         int span_a = -1, span_b = -1, warm = 0, poison = -1, cycle = 0;
+        uint16_t spark = 0;
         int cycles = 0;
+        int drop = 0;   // --dropcheck
         int sus_w = 0, sus_n = 0;   // --sustain W N: W warm-up frames, then N timed ones, the GPU never idle (3 frames per list, 2 lists in flight)
         bool nobs = false;          // frame() records into the list the caller set up (no begin / submit)
         uint32_t ww = 0, wh = 0, ovw = 0, ovh = 0, preset2 = 0;
@@ -544,6 +601,7 @@ int main(int argc, char** argv) {
             else if (!strcmp(argv[i], "--recreate")) recreate = true;
             else if (!strcmp(argv[i], "--preset2") && i + 1 < argc) ++i, recreate = true, preset2 = argv[i][0] == 'L' ? OSR_PRESET_L : argv[i][0] == 'M' ? OSR_PRESET_M : OSR_PRESET_K;
             else if (!strcmp(argv[i], "--poison") && i + 1 < argc) poison = atoi(argv[++i]);
+            else if (!strcmp(argv[i], "--spark") && i + 1 < argc) spark = uint16_t(strtoul(argv[++i], nullptr, 16));
             else if (!strcmp(argv[i], "--cycle") && i + 1 < argc) cycle = atoi(argv[++i]);
             else if (!strcmp(argv[i], "--cycles") && i + 1 < argc) cycles = atoi(argv[++i]);
             else if (!strcmp(argv[i], "--span") && i + 2 < argc) span_a = atoi(argv[i + 1]), span_b = atoi(argv[i + 2]), i += 2;
@@ -561,7 +619,9 @@ int main(int argc, char** argv) {
             else if (!strcmp(argv[i], "--badout")) badout = true;
             else if (!strcmp(argv[i], "--ofmt") && i + 1 < argc) ofmt = atoi(argv[++i]);
             else if (!strcmp(argv[i], "--cfmt") && i + 1 < argc) cfmt = atoi(argv[++i]);
+            else if (!strcmp(argv[i], "--dfmt") && i + 1 < argc) dfmt = atoi(argv[++i]), d32 = true;
             else if (!strcmp(argv[i], "--failok")) failok = true;
+            else if (!strcmp(argv[i], "--dropcheck") && i + 1 < argc) drop = atoi(argv[++i]);
         }
         std::vector<float> jit;
         {
@@ -570,10 +630,11 @@ int main(int argc, char** argv) {
             while (jf >> a >> b) jit.push_back(a), jit.push_back(b);
         }
         if (int(jit.size()) < 2 * nf) throw std::runtime_error("jitter file has fewer frames");
-        std::wstring dll(argv[8], argv[8] + strlen(argv[8]));
+        std::wstring dll = wide(argv[8]);
 
         Host h;
         h.init();
+        if (drop) drop_dispatches(h.cl, drop);
         OsrApi api{};
         if (OsrGetApi(OSR_ABI_VERSION, &api) != OSR_OK) throw std::runtime_error("OsrGetApi");
         OsrCreateInfo ci{};
@@ -585,8 +646,8 @@ int main(int argc, char** argv) {
         ci.max_render_width = mxw ? mxw : rw, ci.max_render_height = mxh ? mxh : rh, ci.output_width = ow, ci.output_height = oh;
         ci.dlss_path = dll.c_str();
         std::wstring cache_env, data_env;
-        if (const char* ce = getenv("OSR_CACHE")) cache_env.assign(ce, ce + strlen(ce)), ci.cache_dir = cache_env.c_str();   // tests: an ELF cache of their own
-        if (const char* de = getenv("OSR_DATA")) data_env.assign(de, de + strlen(de)), ci.data_dir = data_env.c_str();   // tests: another kernel set
+        if (const char* ce = getenv("OSR_CACHE")) cache_env = wide(ce), ci.cache_dir = cache_env.c_str();   // tests: an ELF cache of their own
+        if (const char* de = getenv("OSR_DATA")) data_env = wide(de), ci.data_dir = data_env.c_str();   // tests: another kernel set
         void* ctx = nullptr;
         auto create = [&] {
             auto t0 = GetTickCount64();
@@ -602,20 +663,21 @@ int main(int argc, char** argv) {
         const auto SRV = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         const auto IST = states ? D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE : SRV;
         const auto DIST = states && d32 ? D3D12_RESOURCE_STATE_DEPTH_READ : IST;
-        const auto OST = states || ofmt == 13 ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        const auto OST = states || ofmt >= 13 ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         const uint32_t pw = rw + pad, ph = rh + pad, cb = c11 || c9e5 || srgb ? 4 : 8;
         ID3D12Resource* color = h.tex(pw, ph, cfmt ? DXGI_FORMAT(cfmt) : c11 ? DXGI_FORMAT_R11G11B10_FLOAT : c9e5 ? DXGI_FORMAT_R9G9B9E5_SHAREDEXP : srgb ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_R16G16B16A16_FLOAT, IST,
                                       srgb ? D3D12_RESOURCE_FLAG_NONE : D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-        ID3D12Resource* depth = d32 ? h.tex(pw, ph, DXGI_FORMAT_D32_FLOAT, DIST, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) : h.tex(pw, ph, DXGI_FORMAT_R32_FLOAT, IST);
+        ID3D12Resource* depth = d32 ? h.tex(pw, ph, DXGI_FORMAT(dfmt), DIST, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) : h.tex(pw, ph, DXGI_FORMAT_R32_FLOAT, IST);
         const DXGI_FORMAT mvf = mv64 ? DXGI_FORMAT_R16G16B16A16_FLOAT : mvhi && !mv16 ? DXGI_FORMAT_R32G32_FLOAT : DXGI_FORMAT_R16G16_FLOAT;
         const uint32_t mvb = mvf == DXGI_FORMAT_R16G16_FLOAT ? 4 : 8;
         ID3D12Resource* mv = mvhi ? h.tex(ow + pad, oh + pad, mvf, IST) : h.tex(pw, ph, mvf, IST);
         ID3D12Resource* expo = h.tex(1, 1, DXGI_FORMAT_R32_FLOAT, SRV);
         const DXGI_FORMAT ofm = ofmt == 1 ? DXGI_FORMAT_R8G8B8A8_UNORM : ofmt == 2 ? DXGI_FORMAT_B8G8R8A8_UNORM : ofmt == 3 ? DXGI_FORMAT_R10G10B10A2_UNORM
                               : ofmt == 10 ? DXGI_FORMAT_R11G11B10_FLOAT : ofmt == 11 ? DXGI_FORMAT_R32G32B32A32_FLOAT
-                              : ofmt == 13 ? DXGI_FORMAT_R9G9B9E5_SHAREDEXP : DXGI_FORMAT_R16G16B16A16_FLOAT;
+                              : ofmt == 13 ? DXGI_FORMAT_R9G9B9E5_SHAREDEXP : ofmt == 14 ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+                              : ofmt == 15 ? DXGI_FORMAT_B8G8R8A8_UNORM_SRGB : DXGI_FORMAT_R16G16B16A16_FLOAT;
         const uint32_t obpp = ofmt == 11 ? 16 : ofmt ? 4 : 8;
-        ID3D12Resource* out = h.tex(ow + pad, oh + pad, ofm, OST, ofmt == 13 ? D3D12_RESOURCE_FLAG_NONE : D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        ID3D12Resource* out = h.tex(ow + pad, oh + pad, ofm, OST, ofmt >= 13 ? D3D12_RESOURCE_FLAG_NONE : D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         const uint64_t cp = (uint64_t(pw) * cb + 255) & ~255ull, dp = (uint64_t(pw) * 4 + 255) & ~255ull;
         const uint64_t o_c = 0, o_d = o_c + cp * ph, o_m = (o_d + dp * ph + 511) & ~511ull,
                        o_e = (o_m + (mvhi ? ((uint64_t(ow + pad) * 8 + 255) & ~255ull) * (oh + pad) : ((uint64_t(pw) * mvb + 255) & ~255ull) * ph) + 511) & ~511ull;
@@ -696,6 +758,15 @@ int main(int argc, char** argv) {
                         for (uint32_t x = x0; x < std::min(x0 + 16, rw); ++x)
                             for (uint32_t k = 0; k + vb <= bpp; k += vb) if (vb != 2 || bpp != 8 || k < 6) memcpy(d.data() + (size_t(y) * rw + x) * bpp + k, v, vb);
                 };
+                // --spark HHHH: 300 single texels a frame, elsewhere each frame, set to that f16 value (7C00 inf, 7E00 NaN)
+                if (spark && !srgb && !srgbref) {
+                    uint32_t s = 2654435769u * uint32_t(f + 1);
+                    for (int k = 0; k < 300; ++k) {
+                        s = s * 1664525u + 1013904223u;
+                        const size_t at = (size_t(8 + (s >> 8) % (rh - 16)) * rw + 8 + (s >> 4) % (rw - 16)) * 8;
+                        for (int c = 0; c < 3; ++c) memcpy(col.data() + at + 2 * c, &spark, 2);
+                    }
+                }
                 if (f == poison && !srgb && !srgbref) {
                     const uint16_t hv[4] = {0x7E00, 0x7C00, 0xFC00, 0x7BFF};
                     for (int k = 0; k < 4; ++k) blk(col, 8, 200 * (k + 1) % rw, 100 * (k + 1) % rh, &hv[k], 2);
