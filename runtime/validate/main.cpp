@@ -30,6 +30,12 @@
 //   --dropcheck N: the process's first N dispatches are not recorded (nothing more runs on the GPU for it), so the runtime's
 //   first N pipeline checks read a wrong output: 1 = the PSOs without our root signature take over (same output expected),
 //   2 = those fail too and Create must refuse, as it would with a layer or a driver that breaks them
+//   --discard F: frame F's list is recorded and reset without being executed, which D3D12 allows (the frames after it are
+//   written as usual; given again, one more frame); --reset F: frame F asks for a reset (as frame 0 does; may be given
+//   again); --unhooked F: frame F's list goes to the queue behind the runtime's hook (OSR_VK_EXEC=1: its second
+//   half never runs, the next Evaluate must refuse), --unhookedlate F: the same, reset before the GPU gets to it
+//   --tight DIR: the game's textures with USE_TIGHT_ALIGNMENT (Agility SDK 1.618, Pragmata's motion vectors), DIR the folder
+//   of its D3D12Core.dll from the exe's; --tightref DIR: that SDK without the flag (same output expected)
 //   osr_rt_validate --gen <dir> <rw> <rh> <frames>: writes a synthetic kit sequence (gen_kit below)
 //   osr_rt_validate --score <out dir> <ref dir> <ow> <oh> <frames> [mk]: compares written frames with references (score below)
 //   osr_rt_validate --check <nvngx_dlss.dll>: whether the runtime takes that DLL's weights (check_dll below)
@@ -44,6 +50,8 @@
 
 #include "opensr_api.h"
 
+#pragma comment(lib, "dxguid.lib")   // CLSID_D3D12SDKConfiguration
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -51,6 +59,7 @@
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -70,6 +79,16 @@ struct Host {
     ID3D12GraphicsCommandList* cl = nullptr;
     ID3D12Fence* fence = nullptr;
     uint64_t fv = 0;
+    const char* sdk = nullptr;   // --tight / --tightref
+    D3D12_RESOURCE_FLAGS tight = D3D12_RESOURCE_FLAG_NONE;
+    HRESULT create_device(IDXGIAdapter1* ad) {
+        if (!sdk) return D3D12CreateDevice(ad, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&dev));
+        ID3D12SDKConfiguration1* cfg = nullptr;
+        ID3D12DeviceFactory* fac = nullptr;
+        check(D3D12GetInterface(CLSID_D3D12SDKConfiguration, IID_PPV_ARGS(&cfg)), "ID3D12SDKConfiguration1");
+        check(cfg->CreateDeviceFactory(618, sdk, IID_PPV_ARGS(&fac)), "CreateDeviceFactory(618)");
+        return fac->CreateDevice(ad, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&dev));
+    }
     void init() {
         IDXGIFactory6* f = nullptr;
         check(CreateDXGIFactory2(0, IID_PPV_ARGS(&f)), "CreateDXGIFactory2");
@@ -82,11 +101,12 @@ struct Host {
         }
         if (!ad) throw std::runtime_error("no AMD adapter");
         debug_layer();
-        check(D3D12CreateDevice(ad, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&dev)), "D3D12CreateDevice");
+        check(create_device(ad), "D3D12CreateDevice");
         debug_messages();
         ad->Release(), f->Release();
         D3D12_COMMAND_QUEUE_DESC qd{D3D12_COMMAND_LIST_TYPE_DIRECT};
         check(dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&q)), "queue");
+        raw_execute = (*reinterpret_cast<decltype(raw_execute)**>(q))[10];
         check(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&ca)), "alloc");
         check(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, ca, nullptr, IID_PPV_ARGS(&cl)), "list");
         cl->Close();
@@ -139,10 +159,27 @@ struct Host {
         check(ca->Reset(), "alloc reset");
         check(cl->Reset(ca, nullptr), "list reset");
     }
-    void submit() {
+    // ExecuteCommandLists as it is before the runtime hooks the queue's class (init)
+    void(STDMETHODCALLTYPE* raw_execute)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*) = nullptr;
+    enum How { Run, Discard, Unhooked, UnhookedLate };
+    void submit(How how = Run) {
         check(cl->Close(), "close");
+        if (how == Discard) return;
         ID3D12CommandList* l = cl;
-        q->ExecuteCommandLists(1, &l);
+        ID3D12Fence* gate = nullptr;
+        if (how == UnhookedLate) {
+            check(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate)), "gate");
+            check(q->Wait(gate, 1), "gate wait");
+        }
+        if (how == Run) q->ExecuteCommandLists(1, &l);
+        else raw_execute(q, 1, &l);
+        if (gate) {
+            ID3D12CommandAllocator* other = nullptr;
+            check(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&other)), "alloc");
+            check(cl->Reset(other, nullptr), "list reset");
+            check(cl->Close(), "close");
+            check(gate->Signal(1), "gate signal");
+        }
         check(q->Signal(fence, ++fv), "signal");
         HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         fence->SetEventOnCompletion(fv, ev);
@@ -185,7 +222,7 @@ struct Host {
     ID3D12Resource* tex(uint32_t w, uint32_t h, DXGI_FORMAT f, D3D12_RESOURCE_STATES st,
                         D3D12_RESOURCE_FLAGS fl = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {
         D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
-        D3D12_RESOURCE_DESC rd{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, w, h, 1, 1, f, {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN, fl};
+        D3D12_RESOURCE_DESC rd{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, w, h, 1, 1, f, {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN, fl | tight};
         ID3D12Resource* r = nullptr;
         check(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, st, nullptr, IID_PPV_ARGS(&r)), "texture");
         return r;
@@ -224,6 +261,7 @@ static void upload_tex(Host& h, ID3D12Resource* up, uint64_t up_off, ID3D12Resou
     D3D12_RESOURCE_BARRIER b = tr(t, st, D3D12_RESOURCE_STATE_COPY_DEST);
     h.cl->ResourceBarrier(1, &b);
     D3D12_RESOURCE_DESC rd = t->GetDesc();
+    rd.Alignment = 0;
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
     h.dev->GetCopyableFootprints(&rd, 0, 1, up_off, &fp, nullptr, nullptr, nullptr);
     fp.Footprint.RowPitch = pitch;
@@ -580,6 +618,10 @@ int main(int argc, char** argv) {
         uint16_t spark = 0;
         int cycles = 0;
         int drop = 0;   // --dropcheck
+        std::set<int> odd, resets{0};   // --discard / --unhooked / --unhookedlate; --reset
+        Host::How odd_how = Host::Run;
+        const char* sdk = nullptr;
+        bool tight = false;
         int sus_w = 0, sus_n = 0;   // --sustain W N: W warm-up frames, then N timed ones, the GPU never idle (3 frames per list, 2 lists in flight)
         bool nobs = false;          // frame() records into the list the caller set up (no begin / submit)
         uint32_t ww = 0, wh = 0, ovw = 0, ovh = 0, preset2 = 0;
@@ -622,6 +664,11 @@ int main(int argc, char** argv) {
             else if (!strcmp(argv[i], "--dfmt") && i + 1 < argc) dfmt = atoi(argv[++i]), d32 = true;
             else if (!strcmp(argv[i], "--failok")) failok = true;
             else if (!strcmp(argv[i], "--dropcheck") && i + 1 < argc) drop = atoi(argv[++i]);
+            else if (!strcmp(argv[i], "--discard") && i + 1 < argc) odd_how = Host::Discard, odd.insert(atoi(argv[++i]));
+            else if (!strcmp(argv[i], "--unhooked") && i + 1 < argc) odd_how = Host::Unhooked, odd.insert(atoi(argv[++i]));
+            else if (!strcmp(argv[i], "--unhookedlate") && i + 1 < argc) odd_how = Host::UnhookedLate, odd.insert(atoi(argv[++i]));
+            else if (!strcmp(argv[i], "--reset") && i + 1 < argc) resets.insert(atoi(argv[++i]));
+            else if ((!strcmp(argv[i], "--tight") || !strcmp(argv[i], "--tightref")) && i + 1 < argc) tight = !argv[i][7], sdk = argv[++i];
         }
         std::vector<float> jit;
         {
@@ -633,6 +680,8 @@ int main(int argc, char** argv) {
         std::wstring dll = wide(argv[8]);
 
         Host h;
+        h.sdk = sdk;
+        if (tight) h.tight = D3D12_RESOURCE_FLAGS(0x400);   // D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT
         h.init();
         if (drop) drop_dispatches(h.cl, drop);
         OsrApi api{};
@@ -833,7 +882,7 @@ int main(int argc, char** argv) {
             }
             OsrFrame fr{};
             fr.size = sizeof fr;
-            fr.flags = f == 0 && load ? OSR_FRAME_RESET : 0;
+            fr.flags = resets.count(f) && load ? OSR_FRAME_RESET : 0;
             fr.render_width = fw, fr.render_height = fh;
             fr.jitter_x = jit[2 * f], fr.jitter_y = jit[2 * f + 1];
             fr.color = {color, uint32_t(IST), pad, pad}, fr.depth = {nodepth ? nullptr : depth, uint32_t(DIST), pad, pad};
@@ -847,6 +896,8 @@ int main(int argc, char** argv) {
                 printf("frame %d refused: %s\n", f, e);
                 ++failed, dump = false;
             }
+            const Host::How how = odd.count(f) ? odd_how : Host::Run;
+            if (how != Host::Run) printf("frame %d %s\n", f, how == Host::Discard ? "reset without being executed" : "executed behind the hook"), dump = false;
             if (dump) {
                 D3D12_RESOURCE_BARRIER b = tr(out, OST, D3D12_RESOURCE_STATE_COPY_SOURCE);
                 h.cl->ResourceBarrier(1, &b);
@@ -858,7 +909,7 @@ int main(int argc, char** argv) {
                 std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
                 h.cl->ResourceBarrier(1, &b);
             }
-            if (!nobs) h.submit();
+            if (!nobs) h.submit(how);
             if (dump) {
                 uint8_t* m = nullptr;
                 check(rb->Map(0, nullptr, reinterpret_cast<void**>(&m)), "map rb");

@@ -607,7 +607,6 @@ void OsrContext::evaluate(const OsrFrame& fr, ID3D12GraphicsCommandList* cl) {
             throw std::invalid_argument(std::string(name) + ": " + std::to_string(w) + "x" + std::to_string(h) + " at " + std::to_string(t->x) + "," +
                                         std::to_string(t->y) + " does not fit the " + std::to_string(d.Width) + "x" + std::to_string(d.Height) + " texture");
     }
-    const bool reset = (fr.flags & OSR_FRAME_RESET) || frames == 0;
     const uint32_t slot = uint32_t(frames % D3dGpu::kSlots);
     timing();   // of the frame recorded kSlots - 1 ago (resolved into its slot by then)
 
@@ -617,6 +616,8 @@ void OsrContext::evaluate(const OsrFrame& fr, ID3D12GraphicsCommandList* cl) {
         if (++skipped <= 8 || !(skipped & (skipped - 1))) log("frame %llu skipped, output not written (%llu so far): %s", (unsigned long long)frames, (unsigned long long)skipped, why.c_str());
         return;
     }
+    // a reset whose frame was thrown away with its list is this frame's
+    const bool reset = gpu->take_lost_reset() || (fr.flags & OSR_FRAME_RESET) || frames == 0;
     model->stats(*this);
     gpu->bind(cl, slot);
     std::vector<D3D12_RESOURCE_BARRIER> back;
@@ -643,7 +644,7 @@ void OsrContext::evaluate(const OsrFrame& fr, ID3D12GraphicsCommandList* cl) {
         ofmt = fo;
         if (!direct_out && fo != F_RGBA16F) ensure("raw_out", uint64_t(pitch_of(ow, fo)) * oh);
         model->evaluate(*this, fr, reset, slot);   // two stamps inside (after its input stage, after its network)
-        gpu->handover();   // Vulkan executor: the kernels end here, the rest of the list runs after them
+        gpu->handover(reset);   // Vulkan executor: the kernels end here, the rest of the list runs after them
         if (direct_out) {
             gpu->barrier();   // the stores done before the game's next use, whatever its state
         } else if (fo == F_RGBA16F) {

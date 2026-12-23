@@ -7,7 +7,7 @@ kernels written from scratch. It is the Super Resolution runtime of the OpenNR p
 Super Resolution, OptiScaler hands the frame to OpenSR. RX 7000 cards and RDNA3 / RDNA 3.5 graphics are experimental, and so
 are RX 6000 cards with preset K and Linux through Proton.
 
-**Status:** 0.1.3, released on 2026-12-21.
+**Status:** 0.1.4, released on 2026-12-23.
 
 Copyright (c) 2026 OpenNR. License: GPL-3.0-or-later (see [License](#license)).
 

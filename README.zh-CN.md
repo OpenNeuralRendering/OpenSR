@@ -9,7 +9,7 @@ OpenSR 在 AMD Radeon RX 9000 系列显卡（RDNA4）上运行 NVIDIA DLSS Super
 交给 OpenSR。RX 7000 系列显卡和 RDNA3 / RDNA 3.5 核显为实验性支持；RX 6000 系列（仅预设 K）和
 通过 Proton 运行的 Linux 也是实验性支持。
 
-**状态：** 0.1.3，2026-12-21 发布。
+**状态：** 0.1.4，2026-12-23 发布。
 
 Copyright (c) 2026 OpenNR。许可证：GPL-3.0-or-later（见[许可证](#许可证)）。
 

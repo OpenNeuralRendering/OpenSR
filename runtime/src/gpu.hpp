@@ -157,7 +157,8 @@ public:
     // the list's state is known (its Reset was seen) and it may be cut; throws when the cut is off for good
     bool can_cut(ID3D12GraphicsCommandList* cl, std::string& why);
     // ends the frame's recording and cuts cl here: its Vulkan commands run when the game executes the list
-    void handover(ID3D12GraphicsCommandList* cl);
+    void handover(ID3D12GraphicsCommandList* cl, bool reset);
+    bool take_lost_reset();   // since the last call, a frame handed over with `reset` was thrown away unexecuted
     static ID3D12Resource* d3d(const Buffer& b);   // the D3D12 side of a shared buffer, null for the others
 
 private:
@@ -255,7 +256,10 @@ public:
     bool stuck() const { return stuck_; }   // a list of ours did not finish: nothing it reads may be released
     const void* key() const { return vx_ ? static_cast<const void*>(vx_.get()) : dev_; }   // buffers are of this device
     bool can_cut(ID3D12GraphicsCommandList* cl, std::string& why) { return !vx_ || vx_->can_cut(cl, why); }
-    void handover();   // the Vulkan executor: the frame's kernels end here, the list is cut; D3D12: nothing
+    // the Vulkan executor: the frame's kernels end here, the list is cut (reset: the frame starts the history anew);
+    // D3D12: nothing
+    void handover(bool reset = false);
+    bool take_lost_reset() { return vx_ && vx_->take_lost_reset(); }
 
 private:
     bool wait_own();   // false: the own list did not finish in 20 s

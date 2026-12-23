@@ -979,6 +979,7 @@ void D3dGpu::copy_texture_to_buffer(ID3D12Resource* tex, uint32_t state, const B
     const UINT nb = state == D3D12_RESOURCE_STATE_COPY_SOURCE ? 1 : 2;
     cl_->ResourceBarrier(nb, bar);
     D3D12_RESOURCE_DESC rd = tex->GetDesc();
+    rd.Alignment = 0;   // GetCopyableFootprints refuses USE_TIGHT_ALIGNMENT with an alignment
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
     dev_->GetCopyableFootprints(&rd, 0, 1, off, &fp, nullptr, nullptr, nullptr);
     fp.Footprint.Width = w, fp.Footprint.Height = h, fp.Footprint.RowPitch = pitch;
@@ -1002,6 +1003,7 @@ void D3dGpu::copy_buffer_to_texture(const Buffer& src, uint32_t pitch, ID3D12Res
     const UINT nb = state == D3D12_RESOURCE_STATE_COPY_DEST ? 1 : 2;
     cl_->ResourceBarrier(nb, bar);
     D3D12_RESOURCE_DESC rd = tex->GetDesc();
+    rd.Alignment = 0;   // GetCopyableFootprints refuses USE_TIGHT_ALIGNMENT with an alignment
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
     dev_->GetCopyableFootprints(&rd, 0, 1, 0, &fp, nullptr, nullptr, nullptr);
     fp.Footprint.Width = w, fp.Footprint.Height = h, fp.Footprint.RowPitch = pitch;
@@ -1192,11 +1194,11 @@ void D3dGpu::stamp() {
     if (cl_ && nquery_ < kSlotQueries) cl_->EndQuery(qh_, D3D12_QUERY_TYPE_TIMESTAMP, slot_ * kSlotQueries + nquery_++);
 }
 
-void D3dGpu::handover() {
+void D3dGpu::handover(bool reset) {
     if (!vx_) return;
     if (!vx_->vkd3d) stamp();   // the frame's last timestamp: the output copy after it is the game's queue's
     prof_stamp(1);
-    vx_->handover(cl_);
+    vx_->handover(cl_, reset);
     handed_ = true;
     prof_stamp(2);   // into the continuation
 }

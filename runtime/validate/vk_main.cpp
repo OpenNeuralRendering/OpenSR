@@ -8,6 +8,7 @@
 //   [--d32] (depth D32_SFLOAT, read in DEPTH_STENCIL_READ_ONLY_OPTIMAL) [--general] (inputs in GENERAL)
 //   [--loop N] (N more frames of the last inputs, then the runtime's GPU time) [--cycles N] (N times a new context
 //   made before the old one goes and 2 frames on it; private bytes, handles and device-local memory after each)
+//   [--unprepared] (the device made without the runtime's additions: Create must refuse and leave the device alive)
 //   [--chain split] (the game's features in the extensions' structures instead of Vulkan12/13Features)
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
@@ -155,7 +156,7 @@ int main(int argc, char** argv) {
         const uint32_t rw = atoi(argv[2]), rh = atoi(argv[3]), ow = atoi(argv[4]), oh = atoi(argv[5]);
         const int nf = atoi(argv[6]);
         uint32_t preset = OSR_PRESET_K;
-        bool d32 = false, general = false, split = false;
+        bool d32 = false, general = false, split = false, unprepared = false;
         int loop = 0, cycles = 0;
         const char* load_spv = nullptr;
         int load_lds = 0, load_iters = 0, load_groups = 0;
@@ -167,6 +168,7 @@ int main(int argc, char** argv) {
             if (!strcmp(argv[i], "--preset") && i + 1 < argc) ++i, preset = argv[i][0] == 'L' ? OSR_PRESET_L : argv[i][0] == 'M' ? OSR_PRESET_M : OSR_PRESET_K;
             else if (!strcmp(argv[i], "--d32")) d32 = true;
             else if (!strcmp(argv[i], "--general")) general = true;
+            else if (!strcmp(argv[i], "--unprepared")) unprepared = true;
             else if (!strcmp(argv[i], "--loop") && i + 1 < argc) loop = atoi(argv[++i]);
             else if (!strcmp(argv[i], "--cycles") && i + 1 < argc) cycles = atoi(argv[++i]);
             else if (!strcmp(argv[i], "--chain") && i + 1 < argc) split = !strcmp(argv[++i], "split");
@@ -239,8 +241,8 @@ int main(int argc, char** argv) {
         void* setup = nullptr;
         if (api.PrepareVkDevice(g.phys, &dci, &out, &setup) != OSR_OK) throw std::runtime_error("PrepareVkDevice: " + error());
         printf("device: %u extensions, %u queue families asked (the game: 0, 1)\n", out.enabledExtensionCount, out.queueCreateInfoCount);
-        const VkResult cr = vkCreateDevice(g.phys, &out, nullptr, &g.dev);
-        api.FinishVkDevice(setup, cr == VK_SUCCESS ? g.dev : nullptr);
+        const VkResult cr = vkCreateDevice(g.phys, unprepared ? &dci : &out, nullptr, &g.dev);
+        api.FinishVkDevice(setup, cr == VK_SUCCESS && !unprepared ? g.dev : nullptr);
         vk(cr, "vkCreateDevice with the runtime's additions");
         if (memcmp(&v12, &v12_was, sizeof v12) || f2.features.shaderInt64) throw std::runtime_error("FinishVkDevice did not put the game's structures back");
         vkGetDeviceQueue(g.dev, g.qf, 0, &g.q);
@@ -307,6 +309,15 @@ int main(int argc, char** argv) {
             if (api.v1.Create(&ci, &ctx) != OSR_OK) throw std::runtime_error("Create: " + error());
             printf("create %llu ms\n", (unsigned long long)(GetTickCount64() - t0));
         };
+        if (unprepared) {
+            if (api.v1.Create(&ci, &ctx) == OSR_OK) throw std::runtime_error("Create took a device made without PrepareVkDevice");
+            printf("Create refused: %s\n", error().c_str());
+            fflush(stdout);   // a destroyed device ends the process here
+            g.begin();
+            g.submit();
+            printf("ok, the game's device still works\n");
+            return 0;
+        }
         create();
 
         Image color = make_image(g, rw, rh, VK_FORMAT_R16G16B16A16_SFLOAT, false);

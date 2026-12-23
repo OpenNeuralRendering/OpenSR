@@ -28,6 +28,7 @@
 #include <fstream>
 #include <mutex>
 #include <stdexcept>
+#include <utility>
 
 namespace osr {
 
@@ -110,6 +111,7 @@ struct VkExec::Impl {
     struct Link {
         std::mutex m;
         Impl* x = nullptr;
+        bool reset_lost = false;   // the list of a frame that carried a reset was thrown away
     };
     enum : uint8_t { Free, Recording, Recorded, Submitted };
 
@@ -1193,7 +1195,12 @@ bool VkExec::can_cut(ID3D12GraphicsCommandList* cl, std::string& why) {
     return true;
 }
 
-void VkExec::handover(ID3D12GraphicsCommandList* cl) {
+bool VkExec::take_lost_reset() {
+    std::lock_guard<std::mutex> l(p_->link->m);
+    return std::exchange(p_->link->reset_lost, false);
+}
+
+void VkExec::handover(ID3D12GraphicsCommandList* cl, bool reset) {
     Impl& x = *p_;
     if (x.vi) {   // vkd3d-proton: the frame's commands into the list's own command buffer, between full barriers
         if (!x.defer) throw std::runtime_error("VkExec: hand-over outside a frame");
@@ -1227,8 +1234,9 @@ void VkExec::handover(ID3D12GraphicsCommandList* cl) {
                        std::lock_guard<std::mutex> g(l->m);
                        if (l->x) l->x->run(q, s);
                    },
-                   [l, s] {   // the list was reset or released unexecuted
+                   [l, s, reset] {   // the list was reset or released unexecuted
                        std::lock_guard<std::mutex> g(l->m);
+                       l->reset_lost |= reset;
                        if (l->x && l->x->st[s] == Impl::Recorded) l->x->st[s] = Impl::Free;
                    }};
     std::string why;
@@ -1244,9 +1252,9 @@ bool VkExec::init_host(const OsrVkDevice& vd, const std::wstring& cache, std::st
     Impl& x = *p_;
     try {
         vk_host::DeviceInfo di;
+        x.hosted = true;   // before anything can throw: ~Impl destroys a device that is not the game's
         x.dev = static_cast<VkDevice>(vd.device);
         if (!vk_host::find(x.dev, di)) throw std::runtime_error("the game's Vulkan device was not made with PrepareVkDevice");
-        x.hosted = true;
         x.inst = static_cast<VkInstance>(vd.instance), x.phys = static_cast<VkPhysicalDevice>(vd.physical_device);
         VkPhysicalDeviceDriverProperties drv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
         VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &drv};
