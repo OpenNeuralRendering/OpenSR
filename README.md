@@ -7,7 +7,7 @@ kernels written from scratch. It is the Super Resolution runtime of the OpenNR p
 Super Resolution, OptiScaler hands the frame to OpenSR. RX 7000 cards and RDNA3 / RDNA 3.5 graphics are experimental, and so
 are RX 6000 cards with preset K and Linux through Proton.
 
-**Status:** 0.1.4, released on 2026-12-23.
+**Status:** 0.1.5, released on 2026-12-24.
 
 Copyright (c) 2026 OpenNR. License: GPL-3.0-or-later (see [License](#license)).
 
@@ -131,7 +131,8 @@ default options:
   output are always copied, about 0.05 ms more per frame at 1080p Quality on an RX 9070 XT.
 - The kernels read the game's colour, depth and motion textures directly when the format allows it (colour RGBA16F or
   R11G11B10F; depth R32F, D32F, D32S8 or R16F; motion RG16F, RG32F or RGBA16F). Other formats (8- and 10-bit colour,
-  D24 or 16-bit depth) go through a conversion copy first. With motion in RGBA16F (Cyberpunk 2077 with ray tracing),
+  D24 or 16-bit depth, 16-bit UNORM and SNORM, RGB32F, extended range RGB10A2, 5- and 4-bit colour) go through a
+  conversion copy first. With motion in RGBA16F (Cyberpunk 2077 with ray tracing),
   reading it directly saves 0.04 to 0.08 ms per frame at 1080p Quality on an RX 9070 XT.
 - On RX 9000 in D3D12 games, L and M keep their history in textures read through the hardware sampler: 4 to 10% less
   GPU time, same quality. `[OpenSR] HistoryTexture=false` (or `OSR_RRL_TEX=0`) keeps it in buffers, for diagnosis.

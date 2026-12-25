@@ -7,7 +7,7 @@ kernels escritos do zero. É o runtime de Super Resolution do projeto OpenNR: qu
 Resolution, o OptiScaler entrega o quadro ao OpenSR. Placas RX 7000 e gráficos integrados RDNA3 / RDNA 3.5 são
 experimentais, assim como as placas RX 6000 com o preset K e o Linux pelo Proton.
 
-**Estado:** 0.1.4, lançado em 23/12/2026.
+**Estado:** 0.1.5, lançado em 24/12/2026.
 
 Copyright (c) 2026 OpenNR. Licença: GPL-3.0-or-later (veja [Licença](#licença)).
 
@@ -132,7 +132,8 @@ histórico, opções padrão:
   saída sempre são copiadas, cerca de 0,05 ms a mais por quadro em 1080p Quality numa RX 9070 XT.
 - Os kernels leem direto as texturas de cor, profundidade e movimento do jogo quando o formato permite (cor RGBA16F ou
   R11G11B10F; profundidade R32F, D32F, D32S8 ou R16F; movimento RG16F, RG32F ou RGBA16F). Os outros formatos (cor de 8 e
-  10 bits, profundidade D24 ou de 16 bits) passam antes por uma cópia de conversão. Com o movimento em RGBA16F (Cyberpunk
+  10 bits, profundidade D24 ou de 16 bits, UNORM e SNORM de 16 bits, RGB32F, RGB10A2 de faixa estendida, cor de 5 e 4
+  bits) passam antes por uma cópia de conversão. Com o movimento em RGBA16F (Cyberpunk
   2077 com ray tracing), ler direto economiza de 0,04 a 0,08 ms por quadro em 1080p Quality numa RX 9070 XT.
 - Na RX 9000, em jogos D3D12, o L e o M guardam o histórico em texturas lidas pelo amostrador da placa: 4 a 10% menos
   tempo de GPU, mesma qualidade. `[OpenSR] HistoryTexture=false` (ou `OSR_RRL_TEX=0`) o deixa em buffers, para diagnóstico.

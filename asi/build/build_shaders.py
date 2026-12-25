@@ -21,17 +21,21 @@ def collect_specs(gpu_sh: Path, rt_sh: Path, gfx11: bool):
         specs.append((name, src, frag_defs + list(defs)))
 
     # Preset K network blocks
-    spv("blk_enc0", gpu_sh / "pwin_reg.comp", "C=32", "H=2", "MODE=1", "FUSE_MERGE=1", "NOUT=64", "TM=1")
+    if gfx11:
+        spv("blk_enc0", gpu_sh / "pwin_reg.comp", "C=32", "H=2", "MODE=1", "FUSE_MERGE=1", "NOUT=64", "TM=1")
+    else:
+        spv("blk_enc0", gpu_sh / "pwin_win.comp")
+    x96 = [] if gfx11 else ["X96=1"]
     spv("blk_enc1", gpu_sh / "pwin_block.comp", "PREF=1", "C=64", "H=2", "LIN=1", "MODE=0", "SPLIT=2", "FUSE_MERGE=1", "NOUT=64")
     spv("blk_enc2", gpu_sh / "pwin_block.comp", "PREF=1", "C=64", "H=2", "LIN=0", "MODE=0", "SPLIT=2", "FUSE_MERGE=1", "NOUT=96")
-    spv("blk_enc3", gpu_sh / "pwin_block.comp", "PREF=1", "C=96", "H=4", "LIN=0", "MODE=0", "SPLIT=2", "FUSE_MERGE=1", "NOUT=128")
+    spv("blk_enc3", gpu_sh / "pwin_block.comp", "PREF=1", "C=96", "H=4", "LIN=0", "MODE=0", "SPLIT=2", "FUSE_MERGE=1", "NOUT=128", *x96)
     spv("blk_enc3_t", gpu_sh / "pwin_tok.comp", "C=96", "H=4", "NW=16", "FUSE_MERGE=1", "NOUT=128")
     spv("blk_enc4", gpu_sh / "pwin_block.comp", "PREF=1", "C=128", "H=4", "LIN=0", "MODE=0", "SPLIT=2", "FUSE_MERGE=1", "NOUT=160")
     spv("blk_enc4_t", gpu_sh / "pwin_tok.comp", "C=128", "H=4", "NW=16", "FUSE_MERGE=1", "NOUT=160")
     spv("blk_dec5", gpu_sh / "pwin_tok.comp", "C=160", "H=8", "NW=16")
     spv("blk_dec4", gpu_sh / "pwin_block.comp", "PREF=1", "C=128", "H=4", "LIN=0", "MODE=2", "SPLIT=2", "FUSE_UP=1", "CIN=160")
     spv("blk_dec4_t", gpu_sh / "pwin_tok.comp", "C=128", "H=4", "NW=16", "MODE=2", "FUSE_UP=1", "CIN=160")
-    spv("blk_dec3", gpu_sh / "pwin_block.comp", "PREF=1", "C=96", "H=4", "LIN=0", "MODE=2", "SPLIT=2", "FUSE_UP=1", "CIN=128")
+    spv("blk_dec3", gpu_sh / "pwin_block.comp", "PREF=1", "C=96", "H=4", "LIN=0", "MODE=2", "SPLIT=2", "FUSE_UP=1", "CIN=128", *x96)
     spv("blk_dec3_t", gpu_sh / "pwin_tok.comp", "C=96", "H=4", "NW=16", "MODE=2", "FUSE_UP=1", "CIN=128")
     spv("blk_dec2", gpu_sh / "pwin_block.comp", "PREF=1", "C=64", "H=2", "LIN=0", "MODE=2", "SPLIT=2", "FUSE_UP=1", "CIN=96")
     spv("blk_dec1", gpu_sh / "pwin_block.comp", "PREF=1", "C=64", "H=2", "LIN=0", "MODE=2", "SPLIT=2", "FUSE_UP=1", "CIN=64")
@@ -62,9 +66,11 @@ def collect_specs(gpu_sh: Path, rt_sh: Path, gfx11: bool):
         spv(f"hl_output{v}_v", gpu_sh / "hl_output.comp", *defs)
 
     spv("osr_vcheck_v", rt_sh / "osr_vcheck_v.comp")
-    spv("osr_scheck_tv", rt_sh / "osr_scheck_tv.comp")
     spv("k_expo", gpu_sh / "k_expo.comp")
+    spv("k_expo_v", gpu_sh / "k_expo.comp", "VIEWS=1")
     spv("osr_ingest", rt_sh / "osr_ingest.comp")
+    spv("osr_fmtx", rt_sh / "osr_fmtx.comp")
+    spv("osr_ingest_v", rt_sh / "osr_ingest.comp", "VIN=1")
     spv("osr_pack", rt_sh / "osr_pack.comp")
 
     # Presets L and M (RRLite)

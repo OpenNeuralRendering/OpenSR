@@ -236,7 +236,7 @@ struct Ctx {
     void* osr = nullptr;
     uint32_t mw = 0, mh = 0, ow = 0, oh = 0, preset = 0, gen = 0;
     int flags = 0;   // the game's create flags after OptiScaler.ini's [InitFlags] overrides
-    bool auto_exposure = false, unreal = false, warn_ldr = false;
+    bool auto_exposure = false, unreal = false, warn_ldr = false, no_grow = false;
     uint64_t frames = 0;
 };
 
@@ -317,8 +317,8 @@ bool open(Ctx& c, ID3D12Device* dev, const ngx::Parameter* p, void*& out, uint32
     if (rc == OSR_OK && out) return true;
     why = "Create: " + runtime_error();
     // a refusal of these inputs (LDR colour, display-size motion vectors on a preset without them, sizes) is this
-    // feature's; anything else stops OpenSR for the session
-    if (rc != OSR_INVALID_ARGUMENT) block(why);
+    // feature's, and so is a moment without memory; anything else stops OpenSR for the session
+    if (rc != OSR_INVALID_ARGUMENT && why.find("(0x8007000e)") == std::string::npos) block(why);
     return false;
 }
 
@@ -379,10 +379,10 @@ void* create(ID3D12GraphicsCommandList* list, ngx::Parameter* p, std::string& wh
 }
 
 // The panel changed an option: a new context with the same sizes and flags, the old one goes two seconds later.
-void remake(Ctx& c, ID3D12GraphicsCommandList* list, const ngx::Parameter* p) {
+bool remake(Ctx& c, ID3D12GraphicsCommandList* list, const ngx::Parameter* p) {
     c.gen = g_gen;
     ID3D12Device* dev = device_of(list);
-    if (!dev) return;
+    if (!dev) return false;
     void* fresh = nullptr;
     uint32_t preset = 0;
     std::string why;
@@ -392,7 +392,7 @@ void remake(Ctx& c, ID3D12GraphicsCommandList* list, const ngx::Parameter* p) {
     if (!ok) {
         log("options not applied: %s", why.c_str());
         ui::notify("could not apply the change: %s", why.c_str());
-        return;
+        return false;
     }
     void* old = c.osr;
     c.osr = fresh, c.preset = preset, c.frames = 0;
@@ -401,6 +401,18 @@ void remake(Ctx& c, ID3D12GraphicsCommandList* list, const ngx::Parameter* p) {
         g_api.Destroy(old);
     }).detach();
     log("options applied: preset %s", preset_name(preset));
+    return true;
+}
+
+// Dynamic resolution past the size the game created with (DLSS takes any up to the output's): a context for that
+void grow(Ctx& c, ID3D12GraphicsCommandList* list, const ngx::Parameter* p, ID3D12Resource* color, unsigned w, unsigned h) {
+    if ((w <= c.mw && h <= c.mh) || w > c.ow || h > c.oh || c.no_grow) return;
+    const D3D12_RESOURCE_DESC d = color->GetDesc();
+    if (w > d.Width || h > d.Height) return;
+    const uint32_t mw = c.mw, mh = c.mh;
+    c.mw = std::max(mw, c.ow), c.mh = std::max(mh, c.oh);
+    log("render %ux%u past the %ux%u it was created with", w, h, mw, mh);
+    if (!remake(c, list, p)) c.mw = mw, c.mh = mh, c.no_grow = true;
 }
 
 D3D12_RESOURCE_STATES barrier(const char* key, D3D12_RESOURCE_STATES fallback) {
@@ -482,6 +494,8 @@ bool evaluate(void* ctx, ID3D12GraphicsCommandList* list, ngx::Parameter* p, std
     unsigned w = 0, h = 0;
     if (!ngx::get_uint(p, "DLSS.Render.Subrect.Dimensions.Width", w) || !ngx::get_uint(p, "DLSS.Render.Subrect.Dimensions.Height", h) || !w || !h)
         w = c->mw, h = c->mh, ngx::get_uint(p, "Width", w), ngx::get_uint(p, "Height", h);
+    else
+        grow(*c, list, p, color, w, h);
     f.render_width = std::min<uint32_t>(w, c->mw);
     f.render_height = std::min<uint32_t>(h, c->mh);
     ngx::get_float(p, "Jitter.Offset.X", f.jitter_x);
@@ -517,7 +531,7 @@ bool evaluate(void* ctx, ID3D12GraphicsCommandList* list, ngx::Parameter* p, std
         if (m.r && m.from != m.to) transition(list, m.r, m.to, m.from);
     if (rc != OSR_OK) {
         why = "Evaluate: " + runtime_error();
-        block(why);
+        if (rc != OSR_INVALID_ARGUMENT) block(why);   // these inputs refused, as in open()
         return false;
     }
     if (c->warn_ldr) {

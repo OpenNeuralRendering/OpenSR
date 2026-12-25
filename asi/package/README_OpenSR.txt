@@ -2,7 +2,7 @@
 OpenSR for OptiScaler 10 — 简易安装说明 (Win64 D3D12)
 ====================================================================
 
-支持显卡：AMD Radeon RX 9000 系列 (RDNA4)；实验性支持 RX 7000 / RDNA3 / RDNA3.5
+支持显卡：AMD Radeon RX 9000 系列 (RDNA4)；实验性支持 RX 7000 / RDNA3 / RDNA3.5，以及 RX 6000 / RDNA2（仅 Preset K）
 前提条件：已先安装官方 OptiScaler 10（推荐 nightly v10.0.0-pre1 5685a918 或更新版本）
 ※ 本压缩包不包含任何 NVIDIA 专有文件或模型权重。
 
@@ -22,6 +22,7 @@ OpenSR for OptiScaler 10 — 简易安装说明 (Win64 D3D12)
   └── opensr-amd/                     <-- 着色器、语言包与许可文件（必须保留）
       ├── shaders/                    (RDNA4 着色器)
       ├── shaders-gfx11/              (RDNA3 / RDNA3.5 着色器)
+      ├── shaders-gfx103/             (RDNA2 着色器，仅 Preset K)
       ├── lang/                       (多语言包：English / 简体中文 / 日本語 / 한국어 / Português (Brasil))
       │   └── fonts/                  (可选中文字体说明与 SIL OFL 许可)
       └── OpenSR_*.txt / *.md

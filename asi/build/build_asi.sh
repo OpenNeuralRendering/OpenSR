@@ -177,7 +177,6 @@ cp -- asi/package/README_OpenSR.txt "$stage/README_OpenSR.txt"
 for req in \
     "$stage/README_OpenSR.txt" \
     "$stage/opensr-amd/shaders/osr_pack.spv" \
-    "$stage/opensr-amd/shaders/osr_scheck_tv.spv" \
     "$stage/opensr-amd/shaders/rrl_post3_b0x_tv.spv" \
     "$stage/opensr-amd/shaders/aco/aco.txt" \
     "$stage/opensr-amd/lang/English.txt" \
@@ -200,7 +199,6 @@ if [[ "${OPENSR_BUILD_GFX11:-1}" == "1" ]]; then
     for req in \
         "$stage/opensr-amd/shaders-gfx11/rdna3.txt" \
         "$stage/opensr-amd/shaders-gfx11/osr_pack.spv" \
-        "$stage/opensr-amd/shaders-gfx11/osr_scheck_tv.spv" \
         "$stage/opensr-amd/shaders-gfx11/rrl_post3_b0x_tv.spv" \
         "$stage/opensr-amd/shaders-gfx11/aco/aco.txt"; do
         if [[ ! -s "$req" ]]; then

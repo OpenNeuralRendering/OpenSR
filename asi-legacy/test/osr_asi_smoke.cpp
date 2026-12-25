@@ -14,7 +14,10 @@
 // options, the environment decides as in the runtime's default path), --ldr / --mvhi / --nodepth
 // (the same inputs as osr_rt_validate with those switches), --feature N (ngx: create feature N instead of
 // SuperSampling), --expect osr|host (ngx: whose handle the feature must get), --fail-at N (ngx: frame N without colour,
-// the plugin must hand the feature to the host and the run go on).
+// the plugin must hand the feature to the host and the run go on), --refuse-at N (ngx: frame N with a colour subrect outside
+// its texture; the feature made next must get OpenSR again), --create WxH (ngx: the feature made for this render size, the
+// frames at the kit's larger one, as dynamic resolution does: the output is the direct run's), --no-memory (ngx: a first feature made while the
+// device has no memory; the one after it is made as always).
 // On-screen box (ngx only): --present bgra8|rgba8|rgb10a2|rgba16f presents every frame on a hidden window through the
 // process's dxgi.dll (OptiScaler's when it is the host), --hdr10 sets the HDR10 colour space, --keys "F:key,F:key"
 // sends key presses to the plugin (its OnrAsiKey export) before frame F, --shot <file.bmp> saves the last presented
@@ -79,6 +82,24 @@ uint16_t float_to_half(float f) {   // round to nearest even, finite values
     r >>= 13;
     if (lo > 0x1000u || (lo == 0x1000u && (r & 1))) ++r;
     return uint16_t(s | r);
+}
+
+// The device out of memory while g_no_memory is on: every default-heap resource refused
+bool g_no_memory = false;
+using PfnCommitted = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC*,
+                                                 D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void**);
+PfnCommitted g_committed = nullptr;
+HRESULT STDMETHODCALLTYPE committed(ID3D12Device* d, const D3D12_HEAP_PROPERTIES* hp, D3D12_HEAP_FLAGS f, const D3D12_RESOURCE_DESC* rd,
+                                    D3D12_RESOURCE_STATES s, const D3D12_CLEAR_VALUE* c, REFIID id, void** out) {
+    return g_no_memory && hp && hp->Type == D3D12_HEAP_TYPE_DEFAULT ? E_OUTOFMEMORY : g_committed(d, hp, f, rd, s, c, id, out);
+}
+void patch_committed(ID3D12Device* d) {
+    void** slot = *reinterpret_cast<void***>(d) + 27;
+    DWORD old = 0;
+    g_committed = reinterpret_cast<PfnCommitted>(*slot);
+    VirtualProtect(slot, sizeof *slot, PAGE_EXECUTE_READWRITE, &old);
+    *slot = reinterpret_cast<void*>(&committed);
+    VirtualProtect(slot, sizeof *slot, old, &old);
 }
 
 struct Gpu {
@@ -300,7 +321,9 @@ int main(int argc, char** argv) {
         char preset = 0;
         bool fast = false, filter0 = false, noopts = false, ldr = false, mvhi = false, nodepth = false, hdr10 = false;
         std::string present, keys, shot;
-        int feature = ngx::kSuperSampling, fail_at = -1, cycles = 0;
+        int feature = ngx::kSuperSampling, fail_at = -1, refuse_at = -1, cycles = 0;
+        uint32_t cw = 0, ch = 0;
+        bool no_memory = false;
         for (int i = 10; i < argc; ++i) {
             const std::string a = argv[i];
             const auto next = [&] { return i + 1 < argc ? std::string(argv[++i]) : std::string(); };
@@ -319,6 +342,9 @@ int main(int argc, char** argv) {
             else if (a == "--feature") feature = atoi(next().c_str());
             else if (a == "--expect") expect = next();
             else if (a == "--fail-at") fail_at = atoi(next().c_str());
+            else if (a == "--refuse-at") refuse_at = atoi(next().c_str());
+            else if (a == "--create") sscanf_s(next().c_str(), "%ux%u", &cw, &ch);
+            else if (a == "--no-memory") no_memory = true;
             else if (a == "--present") present = next();
             else if (a == "--hdr10") hdr10 = true;
             else if (a == "--keys") keys = next();
@@ -401,10 +427,17 @@ int main(int argc, char** argv) {
             const ngx::Result ir = init(0x5e5e, cwd, g.dev, 0x15);
             if (ngx::failed(ir)) throw std::runtime_error("NGX Init failed");
             if (ngx::failed(alloc(&p)) || !p) throw std::runtime_error("AllocateParameters failed");
-            p->Set("Width", rw), p->Set("Height", rh), p->Set("OutWidth", ow), p->Set("OutHeight", oh);
+            p->Set("Width", cw ? cw : rw), p->Set("Height", ch ? ch : rh), p->Set("OutWidth", ow), p->Set("OutHeight", oh);
             p->Set("PerfQualityValue", int(ngx::kMaxQuality));
             p->Set("DLSS.Feature.Create.Flags", flags);
             if (preset) p->Set("DLSS.Hint.Render.Preset.Quality", unsigned(preset == 'M' ? ngx::kPresetM : preset == 'L' ? ngx::kPresetL : ngx::kPresetK));
+            if (no_memory) {
+                patch_committed(g.dev);
+                g_no_memory = true;
+                create(g.cl, feature, p, &handle);
+                g_no_memory = false;
+                if (handle) release(handle), handle = nullptr;
+            }
             const ngx::Result cr = create(g.cl, feature, p, &handle);
             if (ngx::failed(cr) || !handle) throw std::runtime_error("CreateFeature failed");
             const bool ours = handle->Id >= 0x4F535200u && handle->Id < 0x4F536200u;
@@ -476,7 +509,16 @@ int main(int argc, char** argv) {
                 p->Set("Reset", fi == 0 ? 1 : 0);
                 p->Set("DLSS.Render.Subrect.Dimensions.Width", rw), p->Set("DLSS.Render.Subrect.Dimensions.Height", rh);
                 p->Set("DLSS.Pre.Exposure", 1.0f), p->Set("DLSS.Exposure.Scale", 1.0f), p->Set("Sharpness", 0.0f);
+                p->Set("DLSS.Input.Color.Subrect.Base.X", fi == refuse_at ? rw : 0u);
                 const ngx::Result er = evaluate(g.cl, handle, p, nullptr);
+                if (fi == refuse_at) {
+                    release(handle), handle = nullptr;
+                    const ngx::Result cr = proc<ngx::PfnCreate>(host, "NVSDK_NGX_D3D12_CreateFeature")(g.cl, feature, p, &handle);
+                    if (ngx::failed(cr) || !handle || handle->Id < 0x4F535200u || handle->Id >= 0x4F536200u)
+                        throw std::runtime_error("a refused frame turned OpenSR off for the features after it");
+                    printf("frame %d refused, the next feature is OpenSR's\n", fi);
+                    continue;
+                }
                 if (ngx::failed(er)) {
                     if (fi != fail_at) throw std::runtime_error("EvaluateFeature failed");
                     printf("frame %d: EvaluateFeature failed as asked (0x%08X)\n", fi, er);
