@@ -16,6 +16,7 @@
 #include "osr_ngx_abi.hpp"
 #include "osr_opti_plugin.hpp"
 #include "path_u8.hpp"
+#include "unreal_states.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -472,6 +473,12 @@ struct RetiringOsr {
     void* osr = nullptr;
 };
 
+// OptiScaler.ini's [Hotfix] *ResourceBarrier, -1 where it says nothing. Read at create and at a remake: five reads of
+// the whole file per frame cost the render thread about a millisecond.
+struct HotfixBarriers {
+    long color = -1, motion = -1, depth = -1, exposure = -1, output = -1;
+};
+
 struct FeatureCtx {
     uint64_t uid = 0;
     unsigned int handle_id = 0;
@@ -487,6 +494,7 @@ struct FeatureCtx {
     bool unreal = false;
     bool warn_ldr = false;
     bool no_grow = false;
+    HotfixBarriers barriers;
     uint64_t frames = 0;
     uint64_t last_submitted_val = 0;
     uint32_t pending_unsubmitted = 0;
@@ -775,15 +783,19 @@ bool is_unreal_engine() {
     return n.size() > 19 && _wcsicmp(n.c_str() + n.size() - 19, L"-Win64-Shipping.exe") == 0;
 }
 
-D3D12_RESOURCE_STATES hotfix_barrier(const char* key, D3D12_RESOURCE_STATES fallback) {
-    if (g_host_dir.empty()) return fallback;
+long hotfix_barrier(const char* key) {
+    if (g_host_dir.empty()) return -1;
     const std::string ini = osr::u8::narrow(g_host_dir) + "\\OptiScaler.ini";
     char v[32] = {};
     osr::u8::profile("Hotfix", key, "", v, sizeof v, ini);
-    if (!v[0]) return fallback;
     char* end = nullptr;
     const long n = std::strtol(v, &end, 0);
-    return (n >= 0 && end && *end == '\0') ? D3D12_RESOURCE_STATES(n) : fallback;
+    return (v[0] && n >= 0 && end && *end == '\0') ? n : -1;
+}
+
+HotfixBarriers load_hotfix_barriers() {
+    return {hotfix_barrier("ColorResourceBarrier"), hotfix_barrier("MotionVectorResourceBarrier"), hotfix_barrier("DepthResourceBarrier"),
+            hotfix_barrier("ExposureResourceBarrier"), hotfix_barrier("OutputResourceBarrier")};
 }
 
 const char* preset_name(uint32_t p) {
@@ -1024,6 +1036,7 @@ NVSDK_NGX_Result OSR_NGX_MSABI provider_d3d12_create(ID3D12GraphicsCommandList* 
         ctx->auto_exposure = s.auto_exposure >= 0 ? (s.auto_exposure == 1)
                                                   : ((flags & NVSDK_NGX_DLSS_Feature_Flags_AutoExposure) != 0);
         ctx->unreal = is_unreal_engine();
+        ctx->barriers = load_hotfix_barriers();
         ctx->gen = osr::plugin::settings_generation();
         ctx->warn_ldr = !(flags & NVSDK_NGX_DLSS_Feature_Flags_IsHDR);
 
@@ -1096,6 +1109,7 @@ bool remake_live_context(FeatureCtx& c, const NVSDK_NGX_Parameter* params) {
         c.pending_unsubmitted = 0;
         g_uid_to_feature[c.uid] = &c;
     }
+    c.barriers = load_hotfix_barriers();
     retire_osr_instance(old_uid, c.dev, c.fence, old_fv, old_pend, old_osr);
     log_msg("[opensr] live remake applied: preset=%s (old uid=%llu queued for GPU fence retirement val=%llu)",
             preset_name(new_preset), (unsigned long long)old_uid, (unsigned long long)old_fv);
@@ -1170,12 +1184,14 @@ NVSDK_NGX_Result OSR_NGX_MSABI provider_d3d12_evaluate(ID3D12GraphicsCommandList
             ID3D12Resource* r;
             D3D12_RESOURCE_STATES from, to;
         };
+        const auto from = [](long ini, D3D12_RESOURCE_STATES fallback) { return ini >= 0 ? D3D12_RESOURCE_STATES(ini) : fallback; };
+        const HotfixBarriers& hb = c->barriers;
         const Move moves[] = {
-            {color, hotfix_barrier("ColorResourceBarrier", c->unreal ? D3D12_RESOURCE_STATE_RENDER_TARGET : kRead), kRead},
-            {motion, hotfix_barrier("MotionVectorResourceBarrier", c->unreal ? kUav : kRead), kRead},
-            {depth, hotfix_barrier("DepthResourceBarrier", kRead), kRead},
-            {exposure, hotfix_barrier("ExposureResourceBarrier", kRead), kRead},
-            {output, hotfix_barrier("OutputResourceBarrier", kUav), kUav},
+            {color, from(hb.color, c->unreal ? osr::unreal::state(color, false) : kRead), kRead},
+            {motion, from(hb.motion, c->unreal ? osr::unreal::state(motion, true) : kRead), kRead},
+            {depth, from(hb.depth, kRead), kRead},
+            {exposure, from(hb.exposure, kRead), kRead},
+            {output, from(hb.output, kUav), kUav},
         };
 
         OsrFrame f{};

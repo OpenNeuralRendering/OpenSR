@@ -32,7 +32,7 @@
 //   process's private bytes, handles and local video memory printed after each (leaks)
 //   --dropcheck N: the process's first N dispatches are not recorded (nothing more runs on the GPU for it), so the runtime's
 //   first N pipeline checks read a wrong output: 1 = the PSOs without our root signature take over (same output expected),
-//   2 = those fail too and Create must refuse, as it would with a layer or a driver that breaks them
+//   2 = those fail too and the Vulkan executor takes over, as with a layer or a driver that breaks them
 //   --discard F: frame F's list is recorded and reset without being executed, which D3D12 allows (the frames after it are
 //   written as usual; given again, one more frame), --late K: that Reset comes after K more frames were recorded;
 //   --reset F: frame F asks for a reset (as frame 0 does; may be given again)

@@ -32,3 +32,11 @@ snippets/
 # Derived arrays from analysis runs
 *.npy
 *.npz
+
+# Mesa for the ACO records (tools/aco)
+/tools/aco/mesa/
+/tools/aco/build/
+/tools/aco/build-mesa.cmd
+/tools/aco/*.patch
+/tools/aco/osr/*.exe
+/tools/aco/osr/*.obj

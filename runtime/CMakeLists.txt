@@ -224,6 +224,11 @@ endforeach()
 # OSR_K_TEX=1 (RX 9000 only, off by default): the chroma history and the hidden state in textures read through a hardware
 # linear sampler; _tv reads the game's inputs through views, _tbv from the copies (include/hl_common.glsl TEX_HIST)
 if(NOT FRAG_DEF AND NOT OSR_RDNA2 AND NOT OSR_LDS_COPY)
+    # RX 9000: the group's render footprint in shared memory, up to 0.68 render / output (model_k.cpp kTileRatio)
+    spv(hl_input_t_v ${GPU_SH}/hl_input.comp VIEWS=1 IN_TILE=1 IN_DIL=1 IN_TW=14 IN_TH=47)
+    spv(hl_input_ldr_t_v ${GPU_SH}/hl_input.comp VIEWS=1 IN_TILE=1 IN_DIL=1 IN_TW=14 IN_TH=47 LDR=1)
+    spv(hl_input_mvhi_t_v ${GPU_SH}/hl_input.comp VIEWS=1 IN_TILE=1 IN_TW=14 IN_TH=47 MVHI=1)
+    spv(hl_input_mvhi_ldr_t_v ${GPU_SH}/hl_input.comp VIEWS=1 IN_TILE=1 IN_TW=14 IN_TH=47 MVHI=1 LDR=1)
     foreach(v "" _mvhi _ldr _mvhi_ldr)
         set(defs TEX_HIST=1)
         if(v MATCHES "mvhi")
@@ -264,15 +269,20 @@ spv(rrl_blk32_2h_f8 ${GPU_SH}/rrl_block_c32.comp C=32 MODE=2 OUTF16=1 HEADFUSE=1
 spv(rrl_blk32_1_f8t ${GPU_SH}/rrl_block_c32.comp C=32 MODE=1 RRL_FP8=1 FP8=1 RRL_PVTRUNC=1 RRL_TLAY=1)
 spv(rrl_blk32_2h_f8t ${GPU_SH}/rrl_block_c32.comp C=32 MODE=2 OUTF16=1 HEADFUSE=1 UPFUSE=1 RRL_FP8=1 FP8=1 RRL_PVTRUNC=1 RRL_TLAY=1 RRL_FAST=1)
 # ... and their fast-profile versions (OSR_RRL_FAST=1, rrl_block_c32x.comp: the numerics of the C >= 64 "xf" blocks; enc0
-# two windows per wave, dec0 4 x 2 windows per group). "xf" without the +-448 clamp (blob bounds of enc0 / dec0 checked at Create), "xfc" with it
-spv(rrl_blk32_1_f8txf ${GPU_SH}/rrl_block_c32x.comp MODE=1 RRL_FP8=1 NW=2 NOCL=1 G2=1 W4=1)
-spv(rrl_blk32_1_f8txfc ${GPU_SH}/rrl_block_c32x.comp MODE=1 RRL_FP8=1 NW=2 G2=1 W4=1)
+# four windows per wave, dec0 8 x 2 windows per group; the RADV copies two and 4 x 2). "xf" without the +-448 clamp (blob bounds of enc0 / dec0 checked at Create), "xfc" with it
+function(c32x name)
+    set(RADV_ARGS ${GPU_SH}/rrl_block_c32x.comp NW=2 ${ARGN})
+    spv(${name} ${GPU_SH}/rrl_block_c32x.comp NW=4 ${ARGN})
+    set(SPVS ${SPVS} PARENT_SCOPE)
+endfunction()
+c32x(rrl_blk32_1_f8txf MODE=1 RRL_FP8=1 NOCL=1 G2=1 W4=1)
+c32x(rrl_blk32_1_f8txfc MODE=1 RRL_FP8=1 G2=1 W4=1)
 # "e8": enc0 reading the features as E4M3 codes (rrl_feat_f8*, 24 bytes per point)
-spv(rrl_blk32_1_f8txfe8 ${GPU_SH}/rrl_block_c32x.comp MODE=1 RRL_FP8=1 NW=2 NOCL=1 G2=1 W4=1 FEAT_E8=1)
-spv(rrl_blk32_1_f8txfce8 ${GPU_SH}/rrl_block_c32x.comp MODE=1 RRL_FP8=1 NW=2 G2=1 W4=1 FEAT_E8=1)
-spv(rrl_blk32_2h_f8txf ${GPU_SH}/rrl_block_c32x.comp MODE=2 RRL_WPG=4 NW=2 HEADFUSE=1 RRL_FP8=1 NOCL=1 G2=1 W4=1 UPH=1)
-spv(rrl_blk32_2h_f8txfp ${GPU_SH}/rrl_block_c32x.comp MODE=2 RRL_WPG=4 NW=2 HEADFUSE=1 RRL_FP8=1 NOCL=1 G2=1 W4=1 UPH=1 HEAD12=1)   # see rrl_blk64_2f8txfhp
-spv(rrl_blk32_2h_f8txfc ${GPU_SH}/rrl_block_c32x.comp MODE=2 RRL_WPG=4 NW=2 HEADFUSE=1 RRL_FP8=1 G2=1 W4=1 UPH=1)
+c32x(rrl_blk32_1_f8txfe8 MODE=1 RRL_FP8=1 NOCL=1 G2=1 W4=1 FEAT_E8=1)
+c32x(rrl_blk32_1_f8txfce8 MODE=1 RRL_FP8=1 G2=1 W4=1 FEAT_E8=1)
+c32x(rrl_blk32_2h_f8txf MODE=2 RRL_WPG=4 HEADFUSE=1 RRL_FP8=1 NOCL=1 G2=1 W4=1 UPH=1)
+c32x(rrl_blk32_2h_f8txfp MODE=2 RRL_WPG=4 HEADFUSE=1 RRL_FP8=1 NOCL=1 G2=1 W4=1 UPH=1 HEAD12=1)   # see rrl_blk64_2f8txfhp
+c32x(rrl_blk32_2h_f8txfc MODE=2 RRL_WPG=4 HEADFUSE=1 RRL_FP8=1 G2=1 W4=1 UPH=1)
 spv(rrl_fc1_32_64_f8 ${GPU_SH}/rrl_fc.comp FC=1 KIN=32 NOUT=64 FP8=1)
 spv(rrl_fc1_32_64_f8t ${GPU_SH}/rrl_fc1_c32.comp)
 # FP8 (RDNA4) twins of the C >= 64 blocks, chosen at run time (VkCompiler::fp8)
@@ -496,7 +506,7 @@ find_package(Python3 REQUIRED COMPONENTS Interpreter)
 add_custom_command(TARGET rt_shaders POST_BUILD
     COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/../tools/fp8_mix_check.py ${SPV_DIR} VERBATIM)
 # ACO machine code for chosen kernels (RX 9000 set only; src/aco_pal.hpp): the list aco/aco.txt beside the kernels, and with
-# OSR_ACO_TOOLS = the aco-tools folder (Mesa's RADV built with its capture patch) the records made from this build's SPIR-V
+# OSR_ACO_TOOLS = tools/aco with Mesa's RADV built in it (BUILDING.md) the records made from this build's SPIR-V
 if(NOT FRAG_DEF AND NOT OSR_LDS_COPY)
     configure_file(${CMAKE_CURRENT_SOURCE_DIR}/aco/aco.txt ${SPV_DIR}/aco/aco.txt COPYONLY)
     set(OSR_ACO_TOOLS "" CACHE PATH "aco-tools folder: make the ACO records of the kernels")
@@ -519,7 +529,7 @@ add_custom_command(OUTPUT ${NOP_INC}
     DEPENDS shaders/nop.hlsl cmake/bin2inc.cmake VERBATIM)
 add_custom_target(rt_nop DEPENDS ${NOP_INC})
 
-add_library(OpenSrRuntime SHARED src/runtime.cpp src/model_k.cpp src/model_rrl.cpp src/d3d12.cpp src/vkc.cpp src/vkexec.cpp src/vk_host.cpp src/split.cpp src/weights.cpp src/weights_rrl.cpp src/dll_find.cpp)
+add_library(OpenSrRuntime SHARED src/runtime.cpp src/model_k.cpp src/model_rrl.cpp src/d3d12.cpp src/vkc.cpp src/vkexec.cpp src/vk_host.cpp src/vk_twin.cpp src/split.cpp src/weights.cpp src/weights_rrl.cpp src/dll_find.cpp)
 target_include_directories(OpenSrRuntime PUBLIC include PRIVATE src ${CMAKE_BINARY_DIR}/gen)
 target_link_libraries(OpenSrRuntime PRIVATE Vulkan::Vulkan d3d12 dxgi shell32 ole32 bcrypt)
 set_target_properties(OpenSrRuntime PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${STAGE} RUNTIME_OUTPUT_DIRECTORY_RELEASE ${STAGE})

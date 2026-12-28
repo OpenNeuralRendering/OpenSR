@@ -10,6 +10,7 @@
 
 #include "embed.hpp"
 #include "opensr_api.h"
+#include "unreal_states.hpp"
 
 #include <d3d12.h>
 #include <winternl.h>
@@ -232,15 +233,33 @@ void block(const std::string& why) {
     log("off for this session: %s", why.c_str());
 }
 
+// OptiScaler.ini's [Hotfix] *ResourceBarrier, -1 where it says nothing; read at create and at a remake, not per frame
+struct Barriers {
+    long color = -1, motion = -1, depth = -1, exposure = -1, output = -1;
+};
+
 struct Ctx {
     void* osr = nullptr;
     uint32_t mw = 0, mh = 0, ow = 0, oh = 0, preset = 0, gen = 0;
     int flags = 0;   // the game's create flags after OptiScaler.ini's [InitFlags] overrides
     bool auto_exposure = false, unreal = false, warn_ldr = false, no_grow = false;
+    Barriers barriers;
     uint64_t frames = 0;
 };
 
 const char* preset_name(uint32_t p) { return p == OSR_PRESET_M ? "M" : p == OSR_PRESET_L ? "L" : "K"; }
+
+long barrier(const char* key) {
+    const std::string v = host_ini_string("Hotfix", key);
+    char* end = nullptr;
+    const long n = v.empty() ? -1 : strtol(v.c_str(), &end, 0);
+    return n >= 0 && end && *end == '\0' ? n : -1;
+}
+
+Barriers load_barriers() {
+    return {barrier("ColorResourceBarrier"), barrier("MotionVectorResourceBarrier"), barrier("DepthResourceBarrier"),
+            barrier("ExposureResourceBarrier"), barrier("OutputResourceBarrier")};
+}
 
 uint32_t preset_for(const ngx::Parameter* p) {
     const std::string w = ui::option_word(g_opt_preset);
@@ -360,6 +379,7 @@ void* create(ID3D12GraphicsCommandList* list, ngx::Parameter* p, std::string& wh
     if (flags != game) log("OptiScaler.ini [InitFlags] overrides: create flags 0x%X -> 0x%X", unsigned(game), unsigned(flags));
     c->auto_exposure = g_set.auto_exposure >= 0 ? g_set.auto_exposure == 1 : (flags & ngx::kFlagAutoExposure) != 0;
     c->unreal = is_unreal();
+    c->barriers = load_barriers();
     c->gen = g_gen;
     ui::set_status(row(ONR_T("State"), std::string("~") + ONR_T("Starting")) + weights_row());
     const bool ok = open(*c, dev, p, c->osr, c->preset, why);
@@ -396,6 +416,7 @@ bool remake(Ctx& c, ID3D12GraphicsCommandList* list, const ngx::Parameter* p) {
     }
     void* old = c.osr;
     c.osr = fresh, c.preset = preset, c.frames = 0;
+    c.barriers = load_barriers();
     std::thread([old] {
         std::this_thread::sleep_for(std::chrono::seconds(2));
         g_api.Destroy(old);
@@ -413,13 +434,6 @@ void grow(Ctx& c, ID3D12GraphicsCommandList* list, const ngx::Parameter* p, ID3D
     c.mw = std::max(mw, c.ow), c.mh = std::max(mh, c.oh);
     log("render %ux%u past the %ux%u it was created with", w, h, mw, mh);
     if (!remake(c, list, p)) c.mw = mw, c.mh = mh, c.no_grow = true;
-}
-
-D3D12_RESOURCE_STATES barrier(const char* key, D3D12_RESOURCE_STATES fallback) {
-    const std::string v = host_ini_string("Hotfix", key);
-    char* end = nullptr;
-    const long n = v.empty() ? -1 : strtol(v.c_str(), &end, 0);
-    return n >= 0 && end && *end == '\0' ? D3D12_RESOURCE_STATES(n) : fallback;
 }
 
 void transition(ID3D12GraphicsCommandList* l, ID3D12Resource* r, D3D12_RESOURCE_STATES a, D3D12_RESOURCE_STATES b) {
@@ -483,11 +497,13 @@ bool evaluate(void* ctx, ID3D12GraphicsCommandList* list, ngx::Parameter* p, std
         ID3D12Resource* r;
         D3D12_RESOURCE_STATES from, to;
     };
-    const Move moves[] = {{color, barrier("ColorResourceBarrier", c->unreal ? D3D12_RESOURCE_STATE_RENDER_TARGET : read), read},
-                          {motion, barrier("MotionVectorResourceBarrier", c->unreal ? uav : read), read},
-                          {depth, barrier("DepthResourceBarrier", read), read},
-                          {exposure, barrier("ExposureResourceBarrier", read), read},
-                          {output, barrier("OutputResourceBarrier", uav), uav}};
+    const auto from = [](long ini, D3D12_RESOURCE_STATES fallback) { return ini >= 0 ? D3D12_RESOURCE_STATES(ini) : fallback; };
+    const Barriers& b = c->barriers;
+    const Move moves[] = {{color, from(b.color, c->unreal ? osr::unreal::state(color, false) : read), read},
+                          {motion, from(b.motion, c->unreal ? osr::unreal::state(motion, true) : read), read},
+                          {depth, from(b.depth, read), read},
+                          {exposure, from(b.exposure, read), read},
+                          {output, from(b.output, uav), uav}};
 
     OsrFrame f{};
     f.size = sizeof f;

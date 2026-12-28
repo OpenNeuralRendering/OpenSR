@@ -56,6 +56,10 @@ struct ModelK : Model {
     bool ldr = false;    // colour already tone mapped (IsHDR off): hl_*_ldr kernels
     bool ae = false;     // auto exposure (HDR only, as the DLL)
     uint64_t ae_calls = 0;
+    // RX 9000 (D3D12, a Vulkan game on AMD's driver), inputs through views: the input kernel with the render footprint of its group in shared memory
+    // (hl_input.comp IN_TILE), which holds up to this ratio of render to output
+    bool tile = false;
+    static constexpr double kTileRatio = 0.68;
     bool no_expo = false;   // the last frame had no exposure (its slots all 0)
     uint32_t aw = 0, ah = 0;   // auto exposure luma grid
     // OSR_K_TEX=1 (RX 9000, views; off by default): chroma[] and "hidden" are RGBA16F textures the hl_*_tv / _tbv kernels
@@ -87,6 +91,35 @@ struct ModelK : Model {
         }
     }
 
+    // The tensors that live only inside a frame: the first and last pass that touch them (0 hl_input, 1.. the layers in
+    // order, 12 hl_output). In one buffer, over the same bytes when no pass needs both (every pass waits for the one
+    // before); apart on the Vulkan executor and for stats()
+    struct Net {
+        std::string name;
+        uint64_t size;
+        int first, last;
+        uint64_t at = 0;
+    };
+    static void place(OsrContext& c, std::vector<Net> t) {
+        if (c.gpu->vk() || getenv("OSR_K_STATS")) {
+            for (const Net& x : t) c.mk(x.name, x.size);
+            return;
+        }
+        for (Net& x : t) x.size = (x.size + 0xFFFF) & ~0xFFFFull;
+        std::stable_sort(t.begin(), t.end(), [](const Net& x, const Net& y) { return x.size > y.size; });
+        uint64_t end = 0;
+        for (size_t i = 0; i < t.size(); ++i) {
+            for (size_t j = 0; j < i;) {
+                const bool hit = t[i].first <= t[j].last && t[j].first <= t[i].last && t[i].at < t[j].at + t[j].size && t[j].at < t[i].at + t[i].size;
+                if (hit) t[i].at = t[j].at + t[j].size, j = 0;
+                else ++j;
+            }
+            end = std::max(end, t[i].at + t[i].size);
+        }
+        const uint64_t base = c.mk("net", end).addr;
+        for (const Net& x : t) c.b[x.name] = Buffer{nullptr, base + x.at, x.size, nullptr};
+    }
+
     void create(OsrContext& c, const std::wstring& dlss) override {
         auto al = [](double v) { return std::max<uint32_t>(uint32_t(std::ceil(v / 64.0)) * 64, 512); };
         c.nw = al(0.5 * c.ow) / 2, c.nh = al(0.5 * c.oh) / 2;
@@ -107,7 +140,7 @@ struct ModelK : Model {
             i8 = !l.empty();
         }
         const uint64_t N = uint64_t(c.nw) * c.nh;
-        c.mk("x16", N * 32), c.mk("pdl", N * 80);
+        std::vector<Net> t = {{"x16", N * 32, 0, 1}, {"pdl", N * 80, 11, 12}};
         {
             char v[8] = {};
             tex = GetEnvironmentVariableA("OSR_K_TEX", v, sizeof v) && v[0] == '1' && c.views_ok && !c.rdna3 && !c.rdna2 && !c.gpu->vk();
@@ -164,10 +197,10 @@ struct ModelK : Model {
             for (auto& p : pairs) sz[p[0]] = sz[p[1]];
             for (const auto& L : kLayers) {
                 auto [lw, lh] = sz[L.name];
-                const int C = L.kind != 'd' ? L.Cin : L.Cout;
+                const int C = L.kind != 'd' ? L.Cin : L.Cout, pass = int(&L - kLayers) + 1;   // enc i is the skip of dec i, pass 11 - i
                 // the up projections and the last decoder's output (pdl head fused in) stay inside the blocks
-                if (strcmp(L.name, "dec0")) c.mk(std::string("y_") + L.name, uint64_t(lw) * lh * C * 2);
-                if (L.kind == 'e') c.mk(std::string("pool_") + L.name, uint64_t(lw / 2) * (lh / 2) * L.Cout * 2);
+                if (strcmp(L.name, "dec0")) t.push_back({std::string("y_") + L.name, uint64_t(lw) * lh * C * 2, pass, L.kind == 'e' ? 12 - pass : pass + 1});
+                if (L.kind == 'e') t.push_back({std::string("pool_") + L.name, uint64_t(lw / 2) * (lh / 2) * L.Cout * 2, pass, pass + 1});
             }
         }
         for (const auto& L : kLayers)
@@ -184,8 +217,9 @@ struct ModelK : Model {
                 c.K(std::string("blk_") + n + v + "a"), c.K(std::string("blk_") + n + v + "b");
             }
             auto [w4, h4] = sz["dec4"];
-            c.mk("hobuf", ob), c.mk("hxbuf", uint64_t(gdiv(w4 + 7, 8)) * gdiv(h4 + 7, 8) * 64 * 128 * 2);
+            t.push_back({"hobuf", ob, 5, 7}), t.push_back({"hxbuf", uint64_t(gdiv(w4 + 7, 8)) * gdiv(h4 + 7, 8) * 64 * 128 * 2, 7, 7});
         }
+        place(c, std::move(t));
         // pwin_tok.comp takes 45-62 KB of LDS: one workgroup per CU (2 per WGP of 128 KB), so one round of the GPU
         // is as many workgroups as CUs. Unknown units: 64 (RX 9070 XT, where the rule was measured)
         const uint32_t cus = c.gpu->compute_units();
@@ -203,6 +237,8 @@ struct ModelK : Model {
         // auto exposure: not the ACO record, whose output differs from the driver's in a few values with it
         if (c.views_ok && ae) c.k[hl_in(true)] = c.gpu->load(osr::u8::text(c.spv / (hl_in(true) + ".spv")), 32, false);
         if (c.views_ok) k64(c, hl_in(true)), k64(c, hl_out(true)), c.K("k_expo_v");
+        tile = c.views_ok && !tex && !c.rdna3 && !c.rdna2 && (!c.gpu->vk() || (c.gpu->host() && !c.gpu->vk_mesa())) && !getenv("OSR_K_NO_TILE");
+        if (tile) k64(c, hl_in_t());
         if (c.views_ok && c.packs()) k64(c, hl_out_p());   // opensr-gfx103 has no *_p_v
     }
 
@@ -271,16 +307,17 @@ struct ModelK : Model {
 
     // v: the variant reading the game's textures through views (OsrContext::direct_in)
     std::string hl_sfx(bool v) const { return std::string(mvhi ? "_mvhi" : "") + (ldr ? "_ldr" : "") + (tex ? (v ? "_tv" : "_tbv") : v ? "_v" : ""); }
-    // The input / output kernels as wave64 on RX 9000 under D3D12: the same bits, less time (their subgroup shuffles stay
-    // inside 32 lanes). OSR_K_WAVE32=1 keeps wave32; RX 7000, RX 6000 and Vulkan were not measured and keep it too.
+    // The input / output kernels as wave64 on RX 9000 (D3D12, a Vulkan game on AMD's driver): the same bits, less time (their subgroup shuffles stay
+    // inside 32 lanes). OSR_K_WAVE32=1 keeps wave32; RX 7000, RX 6000 and Mesa were not measured and keep it too.
     // hl_input_v keeps its ACO record (aco.txt), whose bits are not the driver's when the exposure changes (80 to 98 dB).
     // OSR_K_IN64=1: wave64 there too
     void k64(OsrContext& c, const std::string& n) {
         if (c.k.count(n)) return;
-        if (c.rdna3 || c.rdna2 || c.gpu->vk() || getenv("OSR_K_WAVE32") || (n == "hl_input_v" && !getenv("OSR_K_IN64"))) c.K(n);
+        if (c.rdna3 || c.rdna2 || (c.gpu->vk() && (!c.gpu->host() || c.gpu->vk_mesa())) || getenv("OSR_K_WAVE32") || (n == "hl_input_v" && !getenv("OSR_K_IN64"))) c.K(n);
         else c.k[n] = c.gpu->load(osr::u8::text(c.spv / (n + ".spv")), 64);
     }
     std::string hl_in(bool v) const { return "hl_input" + hl_sfx(v); }
+    std::string hl_in_t() const { return "hl_input" + hl_sfx(false) + "_t_v"; }
     std::string hl_out(bool v) const { return "hl_output" + hl_sfx(v); }
     // the output stored into a game texture of another format than rgba16f (OsrContext::plan_views; the K stores in
     // place only with its inputs through views)
@@ -383,6 +420,7 @@ struct ModelK : Model {
         static const bool on = getenv("OSR_K_STATS") != nullptr;
         if (!on || (c.frames != 1 && c.frames != 2)) return;
         auto one = [&](const std::string& n, const Buffer& b) {
+            if (!b.res) return;
             std::vector<uint16_t> h(size_t(b.size / 2));
             c.gpu->download(b, h.data(), h.size() * 2);
             double s = 0, a = 0, m = 0;
@@ -418,6 +456,7 @@ struct ModelK : Model {
         const int lrow = filter_row(int(rw), int(rh), int(ow), int(oh));
         // a NaN or infinite jitter from the game would index the output kernel's LDS tile out of range: taken as 0
         const float jx = std::isfinite(fr.jitter_x) ? fr.jitter_x : 0.0f, jy = std::isfinite(fr.jitter_y) ? fr.jitter_y : 0.0f;
+        const bool it = tile && c.direct_in && sx <= kTileRatio && sy <= kTileRatio && std::fabs(jx) < 64 && std::fabs(jy) < 64;
         uint8_t* pin = c.slot_ptr(slot);
         memset(pin, 0, 1024);
         const uint64_t expo = exposure(c, fr, reset, c.slot_addr(slot) + 960);
@@ -444,6 +483,7 @@ struct ModelK : Model {
             p.a(192, chroma[cur].addr), p.a(200, c.B("hidden").addr), p.a(208, c.B("x16").addr);
             if (c.direct_in)   // views: the rects index the game's textures from their subrect origin
                 p.i(216, {int(fr.color.x), int(fr.color.y), int(fr.depth.x), int(fr.depth.y), int(fr.motion.x), int(fr.motion.y)});
+            if (it) p.i(240, {c.K(hl_in(true)).aco});   // the bits of the kernel it stands for
         }
         {
             Blk p{pin + 512};
@@ -485,7 +525,7 @@ struct ModelK : Model {
             c.gpu->uav(tr(chroma[1 - cur]), kViewSrvs + 1, TF), c.gpu->uav(tr(c.B("hidden")), kViewSrvs + 2, TF);
             c.gpu->move(chroma[cur], tst[cur], TR), c.gpu->move(c.B("hidden"), tst[2], TR);
         }
-        c.run(hl_in(c.direct_in), gdiv(4 * nw, 16), gdiv(2 * nh, 32), PC().a(c.slot_addr(slot)));
+        c.run(it ? hl_in_t() : hl_in(c.direct_in), gdiv(4 * nw, 16), gdiv(2 * nh, 32), PC().a(c.slot_addr(slot)));
         c.gpu->stamp();
         for (const Disp& d : net[c.frames & 7]) c.gpu->dispatch(*d.k, d.pc.b, d.pc.n, d.gx, d.gy, d.gz);
         c.gpu->stamp();

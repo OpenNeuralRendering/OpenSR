@@ -2,6 +2,12 @@
 
 [English](README.md) | [Português (Brasil)](README.pt-BR.md) | 简体中文
 
+> **本项目已结束。** 最后一个版本是 0.1.6，于 2026 年 12 月发布。它仍可使用和下载，但已无人维护：不会再有修复，也不会支持新的驱动或游戏，
+> issue 和 pull request 可能得不到回复。
+>
+> 代码是以 GPL-3.0-or-later 发布的自由软件。欢迎 fork：请保留许可证和署名，并使用你自己的名称。请从 [BUILDING.md](BUILDING.md) 开始，
+> 另见[已知问题](https://github.com/MatheusFerreiraS/OpenNR-OptiScaler/blob/dlss-neural-rendering/KNOWN-ISSUES.md)和[未来的驱动](https://github.com/MatheusFerreiraS/OpenNR-OptiScaler/blob/dlss-neural-rendering/FUTURE-DRIVERS.md)（英文）。
+
 > 本中文说明由非母语者撰写，尚未经过母语者审校。如有不准确或不自然之处，欢迎指正。
 
 OpenSR 在 AMD Radeon RX 9000 系列显卡（RDNA4）上运行 NVIDIA DLSS Super Resolution（超分辨率）的网络（预设 K、L、M），
@@ -9,7 +15,7 @@ OpenSR 在 AMD Radeon RX 9000 系列显卡（RDNA4）上运行 NVIDIA DLSS Super
 交给 OpenSR。RX 7000 系列显卡和 RDNA3 / RDNA 3.5 核显为实验性支持；RX 6000 系列（仅预设 K）和
 通过 Proton 运行的 Linux 也是实验性支持。
 
-**状态：** 0.1.5，2026-12-24 发布。
+**状态：** 0.1.6，最后一个版本，2026 年 12 月。
 
 Copyright (c) 2026 OpenNR。许可证：GPL-3.0-or-later（见[许可证](#许可证)）。
 
@@ -21,7 +27,8 @@ Discord：<https://discord.gg/2Tvt9KNWTt> · Ko-fi：<https://ko-fi.com/T6T213OV
   （`opensr-gfx11\`）；已在四台机器上得到正确画面（两块 RX 7900 XTX、一块 RX 7800 XT、一台 Radeon 8060S）。
   RX 6000 系列（RDNA2）为实验性支持，仅限预设 K，同样使用单独的一套 kernel（`opensr-gfx103\`）；一块 RX 6800 在测试包中
   得到了正确画面，目前还没有 RX 6000 在游戏中运行过。RDNA2 核显及更早的显卡不支持。
-- **驱动**：较新的 AMD Adrenalin 驱动。目前尚未规定最低版本。在 Linux 上使用 Mesa 的 RADV：见
+- **驱动**：较新的 AMD Adrenalin 驱动（使用 26.11.2 和 26.12.1 开发和测试）。比本版本更新的驱动请见
+  [FUTURE-DRIVERS.md](https://github.com/MatheusFerreiraS/OpenNR-OptiScaler/blob/dlss-neural-rendering/FUTURE-DRIVERS.md)（英文）。在 Linux 上使用 Mesa 的 RADV：见
   [OpenNR on Linux](https://github.com/MatheusFerreiraS/OpenNR-OptiScaler/blob/dlss-neural-rendering/docs/LINUX.md)（英文）。
 - **游戏**：支持 DLSS Super Resolution 的 D3D12 或 Vulkan 游戏（Vulkan 仅通过 OpenNR 的 OptiScaler，实验性）。
 - **NVIDIA 文件**：`nvngx_dlss.dll` 310.5.3 或更新版本，可用 K、L、M（310.2.1 和 310.3.0 只有 K；310.1 和 2.x 会被
@@ -125,7 +132,7 @@ RX 6000，游戏外测试（默认设置的 RX 6800，由玩家运行的第 10 �
   内容（SHA-256）查找。
 - kernel 是我们自己编写的 GLSL 计算着色器，编译为 SPIR-V。它们运行在游戏自己的 D3D12 设备上，并录制进游戏的命令列表。
   在 Vulkan 游戏中，它们运行在游戏自己的 Vulkan 设备上（游戏创建设备时由 OptiScaler 加入所需的功能），并录制进游戏的
-  命令缓冲区；此时输入和输出总是经过复制，在 RX 9070 XT 上 1080p Quality 每帧约多 0.05 ms。
+  命令缓冲区；游戏图像允许时，输入和输出直接原位读写，否则经过复制。
 - 格式允许时，kernel 直接读取游戏的颜色、深度和运动矢量纹理（颜色 RGBA16F 或 R11G11B10F；深度 R32F、D32F、D32S8 或
   R16F；运动矢量 RG16F、RG32F 或 RGBA16F）。其他格式（8 位和 10 位颜色、D24 或 16 位深度、16 位
   UNORM 和 SNORM、RGB32F、扩展范围的 RGB10A2、5 位和 4 位颜色）先经过一次转换复制。运动矢量为
@@ -144,7 +151,9 @@ RX 6000，游戏外测试（默认设置的 RX 6800，由玩家运行的第 10 �
 
 ## 编译
 
-需要 Visual Studio 2026（MSVC）、CMake 3.24 或更新版本，以及 Vulkan SDK（用于 `glslangValidator` 和 `dxc`）。
+[BUILDING.md](BUILDING.md) 列出所有选项、其他 kernel 集和测试方法。[DEVELOPMENT.md](DEVELOPMENT.md) 讲解代码结构，供想继续开发的人参考（均为英文）。
+
+需要 Visual Studio 2026（MSVC）、CMake 3.24 或更新版本、Python 3，以及 Vulkan SDK（用于 `glslangValidator`、`dxc` 和 `spirv-opt`）。
 
 ```
 cmake -S runtime -B out/rt/build -G "Visual Studio 18 2026" -A x64
@@ -158,8 +167,9 @@ cmake --build out/rt/build --config Release
 ## 已知限制
 
 - 仅支持 D3D12 和 Vulkan。不支持 D3D11 游戏。Vulkan 游戏的设备在游戏创建它时准备：只有在 OptiScaler 已安装的情况下启动的
-  Vulkan 游戏才会出现 OpenSR；Vulkan 实例版本低于 1.3 的游戏需要 `[OpenSR] Enabled=true`。Vulkan 为实验性支持：在唯一测试过的
-  《荒野大镖客：救赎 2》中画面正确，但 OpenSR 的耗时是 D3D12 下的数倍，原因尚不清楚。OpenNR Installer 只在 D3D12
+  Vulkan 游戏才会出现 OpenSR；Vulkan 实例版本低于 1.3 的游戏需要 `[OpenSR] Enabled=true`。Vulkan 为实验性支持，只测试过
+  《荒野大镖客：救赎 2》。0.1.5 及之前的版本在该游戏中耗时是 D3D12 下的数倍，因为 AMD 驱动会按游戏名称对部分游戏采用不同的
+  编译方式；更新的版本会避开这一点单独编译 kernel。OpenNR Installer 只在 D3D12
   游戏中提供 OpenSR。
 - 渲染分辨率高于输出分辨率时不使用 OpenSR。
 - RX 6000：仅支持预设 K；L 和 M 在这类显卡上太慢。

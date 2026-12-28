@@ -44,6 +44,9 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Hl
     uint64_t hidden;    // f16 rgba, nw x nh
     uint64_t x16;       // f16 out, nw x nh x 16
     ivec2 corg, dorg, morg;   // VIEWS: texel of the game's textures at (0, 0) of the rects (their subrect origin)
+#ifdef IN_TILE
+    int yc2;                  // 1: the luma of the lane's pixel summed as in the ACO record of hl_input_v (one rounding apart)
+#endif
 };
 layout(push_constant) uniform PC { OSR_PC0 uint64_t prm; } pc;
 
@@ -96,6 +99,22 @@ float depth_at(HlInQ P, int x, int y) { return HlF32(hl_el(P.depth, y * P.pitch 
 vec2 mv_at(HlInQ P, int x, int y) { return HlF32x2(hl_el(P.mv, y * P.pitch + x, 8u)).v[0]; }
 #endif
 
+#ifdef IN_TILE
+// RX 9000: the group's render footprint (16 x 64 output pixels, one more texel around) once in shared memory instead of the
+// 9 colours and 20 depths of every thread: tone-mapping terms of the colour (Y, Co, Cg, the mean's weight; the log scale)
+// and the depth. Same operations on the same values, same bits
+shared vec4 sCol[IN_TW * IN_TH];
+shared float sLog[IN_TW * IN_TH];
+#ifndef MVHI
+shared float sDep[IN_TW * IN_TH];
+#endif
+#ifdef IN_DIL
+shared vec2 sMv[IN_TW * IN_TH];   // the dilated motion vector of every texel but the border's
+#endif
+ivec2 t0;   // render pixel of tile element (0, 0)
+int tile_at(int x, int y) { return (y - t0.y) * IN_TW + (x - t0.x); }
+#endif
+
 // nearest render pixel of output position (px, py) (pixel centres), relative to the rect origin
 ivec2 render_px(HlInQ P, float px, float py) {
     precise float x = fma(px, P.rscale.x, -0.5);
@@ -107,12 +126,21 @@ ivec2 render_px(HlInQ P, float px, float py) {
 
 // motion vector (output pixels) at render pixel r with depth dilation; rx / ry may come from different samples
 vec2 dilated_mv(HlInQ P, int rx, int ry) {
+#ifdef IN_TILE
+#ifndef MVHI
+    int si = tile_at(rx, ry);
+    float d0 = sDep[si], d1 = sDep[si - IN_TW - 1], d2 = sDep[si - IN_TW + 1], d3 = sDep[si + IN_TW - 1], d4 = sDep[si + IN_TW + 1];
+#else
+    float d0 = 0, d1 = 0, d2 = 0, d3 = 0, d4 = 0;
+#endif
+#else
     int x0 = P.drect.x, y0 = P.drect.y, xm = P.drect.z, ym = P.drect.w;
     int cx = hl_clampi(x0, rx, 0, xm), cy = hl_clampi(y0, ry, 0, ym);
     int lx = hl_clampi(x0, rx, -1, xm), hx = hl_clampi(x0, rx, 1, xm);
     int ly = hl_clampi(y0, ry, -1, ym), hy = hl_clampi(y0, ry, 1, ym);
     float d0 = depth_at(P, cx, cy);
     float d1 = depth_at(P, lx, ly), d2 = depth_at(P, hx, ly), d3 = depth_at(P, lx, hy), d4 = depth_at(P, hx, hy);
+#endif
     ivec2 o = hl_dilate(d0, d1, d2, d3, d4, P.dinv != 0);
     int ox = o.x, oy = o.y;
     int mx0 = P.mrect.x, my0 = P.mrect.y;
@@ -139,9 +167,39 @@ vec2 mv_hi(HlInQ P, int px, int py) {
     return vec2(vx, vy);
 }
 
+#ifdef IN_TILE
+// hl_bilin4 in two parts, the texels and the weights, then the sum with FMAs: along x the products are exact (11-bit
+// texel x 9-bit weight), so the same bits. x and y precise: without a branch in between the driver would fuse them
+vec2 bilin_load(uint64_t a, int w, int h, float u, float v, out vec4 t[4]) {
+    precise float x = u * float(w) - 0.5;
+    precise float y = v * float(h) - 0.5;
+    float x0 = floor(x), y0 = floor(y);
+    int ix = int(x0), iy = int(y0);
+    t[0] = hl_ld4(a, w, h, ix, iy), t[1] = hl_ld4(a, w, h, ix + 1, iy);
+    t[2] = hl_ld4(a, w, h, ix, iy + 1), t[3] = hl_ld4(a, w, h, ix + 1, iy + 1);
+    return vec2(roundEven((x - x0) * 256.0) / 256.0, roundEven((y - y0) * 256.0) / 256.0);
+}
+vec4 bilin_mix(vec4 t[4], vec2 f) {
+    precise float gx = 1.0 - f.x;
+    precise vec4 a = fma(t[1], vec4(f.x), t[0] * gx), b = fma(t[3], vec4(f.x), t[2] * gx);
+    precise vec4 o = a * (1.0 - f.y) + b * f.y;
+    return o;
+}
+#endif
+
 // reciprocal and quotient by the hardware reciprocal (1 ulp), without the Newton step of the PTX rcp.approx
 float rcpn(float x) { precise float r = 1.0 / x; return r; }
 float divn(float a, float b) { precise float r = a * rcpn(b); return r; }
+
+#ifdef IN_TILE
+// the exponential tail of hist_sample's inverse tone map
+float hist_tail(float x) {
+    precise float e = (x + uintBitsToFloat(0x3C4FAE29u)) * 9.0 * uintBitsToFloat(0x3FB8AA3Bu);
+    precise float n = exp2(e) + -1.0;
+    precise float dd = x * 9.0;
+    return divn(n, dd);
+}
+#endif
 
 // inverse of the history tone map, times the exposure ratio
 vec3 hist_sample(HlInQ P, float px, float py, float k3) {
@@ -204,6 +262,55 @@ void main() {
     float k2 = HU(divn(f168, f158));
     float k3 = HU(divn(f158, f152));
 
+#ifdef IN_TILE
+    {
+        const int gx0 = int(gl_WorkGroupID.x) * 16, gy0 = int(gl_WorkGroupID.y) * 64;
+        t0 = HU(render_px(P, float(gx0) + 0.5, float(gy0) + 0.5) - 1);
+        const ivec2 n = min(HU(render_px(P, float(gx0 + 15) + 0.5, float(gy0 + 63) + 0.5) + 2 - t0), ivec2(IN_TW, IN_TH));
+        const float rn = HU(1.0 / float(n.x));
+        for (int i = int(gl_LocalInvocationIndex); i < n.x * n.y; i += 256) {
+            const int row = int(fma(float(i), rn, 0.5 * rn)), col = i - hl_mul16(row, n.x), at = row * IN_TW + col;
+            const ivec2 r = t0 + ivec2(col, row);
+            const vec3 c = hl_fincol(color_at(P, hl_clampi(P.crect.x, r.x, 0, P.crect.z), hl_clampi(P.crect.y, r.y, 0, P.crect.w)));
+#ifdef LDR
+            float R = c.x, G = c.y, B = c.z;
+#else
+            precise float R = k1 * c.x;
+            precise float G = k1 * c.y;
+            precise float B = k1 * c.z;
+#endif
+            precise float r4 = R * 0.25;
+            precise float g2 = G * 0.5;
+            precise float b4 = B * 0.25;
+            precise float Y = (r4 + g2) + b4;
+            precise float Co = R * 0.5 - B * 0.5;
+            precise float Cg = (g2 - r4) - b4;
+#ifdef LDR
+            precise float l = fma(Y, 3.0, 1.0);
+            const float w = 1.0;
+#else
+            precise float y1 = Y + 1.0;
+            const float w = max(rcpn(y1), P.rcpfloor), l = logk(Y);
+#endif
+            sCol[at] = vec4(Y, Co, Cg, w);
+            sLog[at] = l;
+#ifndef MVHI
+            sDep[at] = depth_at(P, hl_clampi(P.drect.x, r.x, 0, P.drect.z), hl_clampi(P.drect.y, r.y, 0, P.drect.w));
+#endif
+        }
+        barrier();
+#ifdef IN_DIL
+        const ivec2 m = n - 2;
+        const float rm = HU(1.0 / float(m.x));
+        for (int i = int(gl_LocalInvocationIndex); i < m.x * m.y; i += 256) {
+            const int row = int(fma(float(i), rm, 0.5 * rm)), col = i - hl_mul16(row, m.x);
+            sMv[(row + 1) * IN_TW + col + 1] = dilated_mv(P, t0.x + col + 1, t0.y + row + 1);
+        }
+        barrier();
+#endif
+    }
+#endif
+
     // the four samples of the quad: (qx + s0, qy + s1)
     float cx0 = float(qx) + 0.5, cy0 = float(qy) + 0.5;
     float cx1 = float(qx + 1) + 0.5, cy1 = float(qy + 1) + 0.5;
@@ -216,15 +323,53 @@ void main() {
     mv[2] = mv_hi(P, qx, qy + 1);
     mv[3] = mv_hi(P, qx + 1, qy + 1);
 #else
+#ifdef IN_DIL
+    const int m0 = tile_at(r00.x, r00.y), mr = (ry1 - r00.y) * IN_TW, mc = rx1 - r00.x;
+    mv[0] = sMv[m0], mv[1] = sMv[m0 + mc], mv[2] = sMv[m0 + mr], mv[3] = sMv[m0 + mr + mc];
+#else
     mv[0] = dilated_mv(P, r00.x, r00.y);
     mv[1] = dilated_mv(P, rx1, r00.y);
     mv[2] = dilated_mv(P, r00.x, ry1);
     mv[3] = dilated_mv(P, rx1, ry1);
 #endif
+#endif
     bool invalid = P.reset != 0;
     vec3 hist[4];
     vec2 fuv[4];
     float fcx = (float(nx) + 0.5) * 4.0, fcy = (float(ny) + 0.5) * 4.0;
+#ifdef IN_TILE   // every load of the four samples before the first use, no branch in between; the same operations
+    const int sf = 2 * j0 + 1 - j1;
+    vec4 ht[4][4];
+    vec2 hf[4];
+    float uvn = 0.0, uvx = 0.0;
+    for (int s = 0; s < 4; ++s) {
+        precise float px = ((s & 1) != 0 ? cx1 : cx0) + mv[s].x;
+        precise float py = ((s & 2) != 0 ? cy1 : cy0) + mv[s].y;
+        precise float u = px * P.uvscale.x;
+        precise float v = P.uvscale.y * py;
+        uvn = min(uvn, min(u, v)), uvx = max(uvx, max(u, v));   // a NaN is neither below 0 nor above 1
+        precise float hu = px * P.histuv.x;
+        precise float hv = py * P.histuv.y;
+        hf[s] = bilin_load(P.chroma, P.chw, P.chh, hu, hv, ht[s]);
+    }
+    invalid = invalid || uvn < 0.0 || uvx > 1.0;
+    precise float fu = (fcx + mv[sf].x) * P.feeduv.x;
+    precise float fv = (fcy + mv[sf].y) * P.feeduv.y;
+    vec4 ft[4];
+    const vec2 ff = bilin_load(P.hidden, P.nw, P.nh, fu, fv, ft);
+    vec4 hx;
+    for (int s = 0; s < 4; ++s) hist[s] = bilin_mix(ht[s], hf[s]).xyz, hx[s] = hist[s].x;
+#ifndef LDR
+    precise vec4 hk = 1.0 / (1.0 - hx);
+    if (!all(lessThan(hx, vec4(uintBitsToFloat(0x3F7FBE88u)))))
+        for (int s = 0; s < 4; ++s)
+            if (!(hx[s] < uintBitsToFloat(0x3F7FBE88u))) hk[s] = hist_tail(hx[s]);
+    for (int s = 0; s < 4; ++s) {
+        precise vec3 hs = k3 * (hist[s] * hk[s]);
+        hist[s] = hs;
+    }
+#endif
+#else
     for (int s = 0; s < 4; ++s) {
         precise float px = ((s & 1) != 0 ? cx1 : cx0) + mv[s].x;
         precise float py = ((s & 2) != 0 ? cy1 : cy0) + mv[s].y;
@@ -236,11 +381,30 @@ void main() {
         precise float fv = (fcy + mv[s].y) * P.feeduv.y;
         fuv[s] = vec2(fu, fv);
     }
+#endif
 
     // 3x3 render neighbourhood of the quad centre
     ivec2 rc = render_px(P, float(qx) + 1.0, float(qy) + 1.0);
     int x0 = P.crect.x, y0 = P.crect.y;
     vec3 sum = vec3(0), mn = vec3(0), mx = vec3(0);
+#ifdef IN_TILE
+    const int ci = tile_at(rc.x, rc.y);
+    for (int dy = -1; dy <= 1; ++dy)
+        for (int dx = -1; dx <= 1; ++dx) {
+            const vec4 t = sCol[ci + dy * IN_TW + dx];
+            const float l = sLog[ci + dy * IN_TW + dx];
+            precise vec3 lc = t.xyz * l;
+            const bool first = dy == -1 && dx == -1;
+#ifdef LDR
+            precise vec3 s1 = first ? t.xyz : sum + t.xyz;
+#else
+            precise vec3 s1 = first ? t.w * t.xyz : fma(vec3(t.w), t.xyz, sum);
+#endif
+            sum = s1;
+            mx = first ? lc : max(mx, lc);
+            mn = first ? lc : min(mn, lc);
+        }
+#else
     for (int dy = -1; dy <= 1; ++dy) {
         int iy = hl_clampi(y0, rc.y, dy, P.crect.w);
         for (int dx = -1; dx <= 1; ++dx) {
@@ -293,6 +457,7 @@ void main() {
 #endif
         }
     }
+#endif
     precise vec3 mean = sum * uintBitsToFloat(0x3DE38E39u);
 #ifdef LDR
     precise float fm = fma(mean.x, 3.0, 1.0);
@@ -328,7 +493,11 @@ void main() {
     // the pixel this lane writes and its history sample
     int sel = 2 * j0 + 1 - j1;                                // which of the 4 samples (and motion vectors)
     float hy = hist[sel].x;
+#ifdef IN_TILE   // one of the quad's four
+    ivec2 rp = ivec2(j1 != 0 ? r00.x : rx1, j0 != 0 ? ry1 : r00.y);
+#else
     ivec2 rp = render_px(P, float(qx + 1 - j1) + 0.5, float(qy + j0) + 0.5);
+#endif
     int px_ = hl_clampi(x0, rp.x, 0, P.crect.z), py_ = hl_clampi(y0, rp.y, 0, P.crect.w);
     vec3 c = hl_fincol(color_at(P, px_, py_));
 #ifdef LDR
@@ -339,8 +508,14 @@ void main() {
     precise float B = k1 * c.z;
 #endif
     precise float Yc = fma(B, 0.25, fma(R, 0.25, G * 0.5));
+#ifdef IN_TILE
+    precise float ya = fma(0.25, R + B, G * 0.5);
+    if (P.yc2 != 0) Yc = ya;
+#endif
 #ifdef TEX_HIST
     vec4 feed = hl_bilin4_hw(HL_V_HIDDEN, fuv[sel].x, fuv[sel].y);
+#elif defined(IN_TILE)
+    vec4 feed = bilin_mix(ft, ff);
 #else
     vec4 feed = hl_bilin4(P.hidden, P.nw, P.nh, fuv[sel].x, fuv[sel].y);
 #endif

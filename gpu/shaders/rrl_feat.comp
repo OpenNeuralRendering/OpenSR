@@ -17,9 +17,16 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #include "rrl_common.glsl"
+#if defined(FEAT_E8) && defined(TEX_HIST) && TEX_HIST != 0
+#define FEAT_STRIPS 1   // the only variants with the shorter code below: Mesa keeps the others
+#define RRL_PUSH_X int y0;   // first grid row of the dispatch (model_rrl.cpp front)
+#endif
 #include "rrl_frame.glsl"
 #include "rrl_filter.glsl"
 layout(local_size_x = 16, local_size_y = 16) in;
+#if defined(FEAT_STRIPS) && defined(VIN)
+#define DEP_GATHER 1
+#endif
 
 layout(buffer_reference, std430, buffer_reference_align = 2) buffer RU16 { uint16_t v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 8) buffer RF32x2 { vec2 v[]; };
@@ -108,7 +115,12 @@ void main() {
     RrlFrame F = RRL_F;
     const int w = F.render.x, h = F.render.y, Wn = F.net.x, Hn = F.net.y;
     const int Wi = F.internal.x, Hi = F.internal.y;
-    const int X = int(gl_GlobalInvocationID.x), Y = int(gl_GlobalInvocationID.y);
+    const int X = int(gl_GlobalInvocationID.x);
+#ifdef FEAT_STRIPS
+    const int Y = int(gl_GlobalInvocationID.y) + rrl_push.y0;
+#else
+    const int Y = int(gl_GlobalInvocationID.y);
+#endif
     if (X >= Wn + 2 || Y >= Hn + 2) return;
     // X reaches Wn + 1: one mirror leaves the image when Wn + 1 > 2 w - 2 (w <= 17 or w = 33, the same for h); the
     // clamp keeps those reads inside (a negative index read before the colour / depth buffer: device hung)
@@ -148,7 +160,11 @@ void main() {
     for (int k = 0; k < 3; ++k) {
         precise float v = e * col[k];
         bool ok = !isnan(v);
+#ifdef FEAT_STRIPS
+        float vc = min(v, 32752.0);   // a NaN: t = 1 below
+#else
         float vc = v > 32752.0 ? 32752.0 : v;
+#endif
         precise float t = ok ? fma(vc, 100.0, 1.0) : 1.0;
         t = max(t, 1e-4);
         precise float l = log2(t) * L10;
@@ -169,8 +185,33 @@ void main() {
     } else {
         // MV dilation over the clamped 3x3 (nearest = largest inverted depth, eroded = farthest), seq.dilate order
         const float dsg = F.depth_inverted != 0 ? 1.0 : -1.0;
+#ifdef DEP_GATHER
+        ivec2 pb = ivec2(x, y), pw = pb;
+        // Inside the image: the 9 depths from two gathers and two reads instead of ten, the largest and the smallest one by code
+        // dx + 1 | (dy + 1) << 2, in the order of the loop below (the first of equal ones stays)
+        if (x > 0 && y > 0 && x < w - 1 && y < h - 1) {
+            const ivec2 dq = ivec2(x, y) + g_dorg;
+            const vec2 dsz = 1.0 / vec2(textureSize(rrl_views[1], 0));
+            const vec4 a = textureGather(sampler2D(rrl_views[1], rrl_lin_clamp), vec2(dq) * dsz);        // (-1, 0) (0, 0) (0, -1) (-1, -1)
+            const vec4 b = textureGather(sampler2D(rrl_views[1], rrl_lin_clamp), vec2(dq + 1) * dsz);    // (0, 1) (1, 1) (1, 0) (0, 0)
+            const float c = texelFetch(rrl_views[1], dq + ivec2(1, -1), 0).x, d = texelFetch(rrl_views[1], dq + ivec2(-1, 1), 0).x;
+            const float v[8] = {a.w, a.z, c, a.x, b.z, d, b.x, b.y};
+            const uint k[8] = {0u, 1u, 2u, 4u, 6u, 8u, 9u, 10u};
+            float hi = a.y, lo = a.y;
+            uint kh = 5u, kl = 5u;
+            for (int i = 0; i < 8; ++i) {
+                const bool g = v[i] > hi, l = v[i] < lo;
+                hi = g ? v[i] : hi, kh = g ? k[i] : kh;
+                lo = l ? v[i] : lo, kl = l ? k[i] : kl;
+            }
+            const uint kb = F.depth_inverted != 0 ? kh : kl, kw = F.depth_inverted != 0 ? kl : kh;
+            pb += ivec2(kb & 3u, kb >> 2) - 1, pw += ivec2(kw & 3u, kw >> 2) - 1;
+        } else {
+        float best = dsg * DEP_AT(x, y, w), worst = best;
+#else
         float best = dsg * DEP_AT(x, y, w), worst = best;
         ivec2 pb = ivec2(x, y), pw = pb;
+#endif
         for (int dy = -1; dy <= 1; ++dy)
             for (int dx = -1; dx <= 1; ++dx) {
                 ivec2 q = clamp(ivec2(x + dx, y + dy), ivec2(0), ivec2(w - 1, h - 1));
@@ -178,6 +219,9 @@ void main() {
                 if (v > best) best = v, pb = q;
                 if (v < worst) worst = v, pw = q;
             }
+#ifdef DEP_GATHER
+        }
+#endif
         const vec2 sc = vec2(div_rn(float(Wi), float(w)), div_rn(float(Hi), float(h))) * F.mv_scale;   // P+200 (MV scale)
         {
             // PTX: scale * (bias + mv) with bias 0, so -0 becomes +0
@@ -219,8 +263,12 @@ void main() {
         precise vec2 f364 = f358 + f362;
         precise vec2 f368 = f364 * inv;
         precise vec2 f55 = inv * vec2(w, h);
+#ifdef FEAT_STRIPS   // the clamp to the texel centres below holds the one to [0, f55] (f55 = 1 to an ulp), NaN to the first texel too
+        const vec2 uv = f368;
+#else
         vec2 uv;
         for (int k = 0; k < 2; ++k) uv[k] = f368[k] <= 0.0 ? 0.0 : (f368[k] >= f55[k] ? f55[k] : f368[k]);
+#endif
         vec4 pm;
 #if defined(TEX_HIST) && TEX_HIST != 0
         const vec2 uv_pmv = clamp(uv * vec2(PR), vec2(0.5), vec2(PR) - vec2(0.5)) * Finv_mr;
@@ -235,7 +283,12 @@ void main() {
         precise float a = f58 * f381.x;
         precise float b = f58 * f381.y;
         precise float f59 = fma(a, a, b * b);
+#ifdef FEAT_STRIPS
+        precise float sq = sqrt(f59) + 1.0;
+        const float nrm = max(sq, 1.0);   // the same: 1 for 0 and NaN
+#else
         precise float nrm = f59 > 0.0 ? sqrt(f59) + 1.0 : 1.0;
+#endif
         precise float l = log2(nrm) * 0.69314718;     // 0x3F317218
         precise float mt = Fmg.y * l;
         mot = reset ? 0.0 : mt;
@@ -256,14 +309,23 @@ void main() {
     // FAST, exposure unchanged (e == ep > 0): log_col(e (10^(v / 0.36) - 1) / (100 ep)) = v (0.30103 lg2(10) = 1), so a
     // tap's feature is the clamped 2.45 x code, no exp2 / log2; outside, the colour's log (the same for the 4 taps)
     if (e == ep && ep > 0.0) {
+#ifndef FEAT_STRIPS
         vec3 lcol;
         for (int k = 0; k < 3; ++k) lcol[k] = log_col(e * col[k]);
+#endif
         for (int i = 0; i < 4; ++i) {
             vec2 tp = taps[i];
             bool oob = tp.x < 0.0 || tp.x > float(Wi) || tp.y < 0.0 || tp.y > float(Hi) || reset;
             if (i == 0) oob1 = oob;
+#ifdef FEAT_STRIPS
+            vec3 c;
+            if (oob) {
+                for (int k = 0; k < 3; ++k) c[k] = min(log_col(e * col[k]), 448.0);
+            } else {
+#else
             vec3 c = lcol;
             if (!oob) {
+#endif
                 precise vec2 uv = tp * dn;
 #if defined(TEX_HIST) && TEX_HIST != 0
                 const vec4 hv = textureLod(sampler2D(rrl_views[4], rrl_lin_clamp), uv, 0.0);
@@ -327,6 +389,9 @@ void main() {
 #else
             precise float v = e * c[k];
             feat[3 + 3 * i + k] = log_col(v);
+#ifdef FEAT_STRIPS
+            feat[3 + 3 * i + k] = min(feat[3 + 3 * i + k], 448.0);
+#endif
 #endif
         }
     }
@@ -339,12 +404,26 @@ void main() {
         precise float u0 = fma(taps[0].x, div_rn(1.0, float(Wi)), jx);
         precise float v0 = fma(taps[0].y, div_rn(1.0, float(Hi)), jy);
         precise vec2 uv = (vec2(u0, v0) * vec2(w, h)) * inv;
+#if defined(FEAT_STRIPS) && !RRL_BL_MODEL
+        // the codes (-127..127) as bytes + 128 and weights in 1 / 65536: every sum is exact in f32, -128 in it too, so this is the
+        // filter below bit for bit
+        const RrlBl b = rrl_bl_setup(uv, PR);
+        const float w11 = b.f.x * b.f.y, w10 = b.f.x - w11, w01 = b.f.y - w11, w00 = 1.0 - b.f.x - w01;
+        const ivec2 q0 = rrl_clampi(b.i0, PR), q1 = rrl_clampi(b.i0 + 1, PR);
+        const int r0 = rowi(q0.y, PR.x, 0), r1 = rowi(q1.y, PR.x, 0);
+        const uvec4 t = uvec4(ld_u(g_hid, r0 + q0.x), ld_u(g_hid, r0 + q1.x), ld_u(g_hid, r1 + q0.x), ld_u(g_hid, r1 + q1.x)) ^ 0x80808080u;
+        for (int k = 0; k < 4; ++k) {
+            const vec4 u = vec4((t >> (8 * k)) & 255u);
+            hid[k] = fma(u.w, w11, fma(u.z, w01, fma(u.y, w10, fma(u.x, w00, -128.0)))) * (1.0 / 127.0);
+        }
+#else
 #if RRL_BL_MODEL
         RRL_BILINEAR_S8(hid, raw_hid, uv, PR, div_rn);
 #else
         RRL_BILINEAR(hid, fetch_hid, uv, PR, false);
 #ifdef FAST
         hid *= 1.0 / 127.0;
+#endif
 #endif
 #endif
     }
@@ -356,6 +435,19 @@ void main() {
     // two features at a time as packed f16 pairs (the same IEEE roundings per half)
     const uint nz2 = nz | (nz << 16);
     uint ob[10];
+#ifdef FEAT_STRIPS
+    // The sum below in the bits: |x| + noise rounded to even with one bit less and cut to 3 mantissa bits is the bits of x + noise + 1
+    // cut (a carry goes into the exponent). Under 2^-14 the + 1 is not in it, but the E4M3 code is 0 there. Features 0..14 are never
+    // NaN (the max of the log), 0..2 and the filtered history never pass 448 either
+    const uint nz3 = nz2 + 0x00010001u;
+    feat[15] = min(feat[15], 448.0);
+    const bool hn = isnan(hid.x);   // the four are NaN together (their coordinates)
+    for (int j = 0; j < 10; ++j) {
+        vec2 v = vec2(feat[2 * j], feat[2 * j + 1]);
+        if (j >= 8) v = mix(v, vec2(0.0), bvec2(hn));
+        ob[j] = (packFloat2x16(f16vec2(v)) + nz3) & 0xFF80FF80u;
+    }
+#else
     for (int j = 0; j < 10; ++j) {
         const vec2 v = vec2(feat[2 * j], feat[2 * j + 1]);
 #ifdef FAST   // clamp +-448 (the E4M3 range; the blocks then convert without a clamp or a NaN pass): the dithered E4M3
@@ -369,6 +461,7 @@ void main() {
         precise f16vec2 r = t - unpackFloat2x16(mb);
         ob[j] = packFloat2x16(r) & 0xFF80FF80u;
     }
+#endif
 #ifdef FEAT_E8
     // The features as the E4M3 codes the first block makes of these f16 values (f32 -> E4M3 in pairs, rrl_block.comp stage_xf
     // MFUSE 2): the values are within +-448 and finite (clamped above), 20 codes + 4 zero bytes = 24 bytes per point (8-byte

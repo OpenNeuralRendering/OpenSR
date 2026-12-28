@@ -2,12 +2,20 @@
 
 [English](README.md) | Português (Brasil) | [简体中文](README.zh-CN.md)
 
+> **Este projeto acabou.** A última versão é a 0.1.6, lançada em dezembro de 2026. Ela continua funcionando e pode ser baixada,
+> mas ninguém a mantém: não haverá correções nem suporte a drivers ou jogos novos, e issues e pull requests podem ficar
+> sem resposta.
+>
+> O código é software livre sob a GPL-3.0-or-later. Forks são bem-vindos: mantenha a licença e os créditos, e use um nome
+> seu. Comece pelo [BUILDING.md](BUILDING.md). Veja também os [problemas conhecidos](https://github.com/MatheusFerreiraS/OpenNR-OptiScaler/blob/dlss-neural-rendering/KNOWN-ISSUES.md)
+> e os [drivers futuros](https://github.com/MatheusFerreiraS/OpenNR-OptiScaler/blob/dlss-neural-rendering/FUTURE-DRIVERS.md) (em inglês).
+
 O OpenSR roda as redes do DLSS Super Resolution da NVIDIA (presets K, L e M) em placas AMD Radeon RX 9000 (RDNA4), com
 kernels escritos do zero. É o runtime de Super Resolution do projeto OpenNR: quando um jogo pede DLSS Super
 Resolution, o OptiScaler entrega o quadro ao OpenSR. Placas RX 7000 e gráficos integrados RDNA3 / RDNA 3.5 são
 experimentais, assim como as placas RX 6000 com o preset K e o Linux pelo Proton.
 
-**Estado:** 0.1.5, lançado em 24/12/2026.
+**Estado:** 0.1.6, a última versão, dezembro de 2026.
 
 Copyright (c) 2026 OpenNR. Licença: GPL-3.0-or-later (veja [Licença](#licença)).
 
@@ -20,7 +28,8 @@ Discord: <https://discord.gg/2Tvt9KNWTt> · Ko-fi: <https://ko-fi.com/T6T213OVFE
   Radeon 8060S). As RX 6000 (RDNA2) são experimentais e só com o preset K, também com um conjunto de kernels próprio
   (`opensr-gfx103\`); uma RX 6800 deu imagem correta no kit de teste, e nenhuma RX 6000 rodou num jogo ainda. Gráficos
   integrados RDNA2 e placas mais antigas não são suportados.
-- **Driver**: um driver AMD Adrenalin atual. Ainda não há versão mínima definida. No Linux, o RADV do Mesa: veja
+- **Driver**: um driver AMD Adrenalin atual (feito e testado com o 26.11.2 e o 26.12.1). Para drivers mais
+  novos que esta versão, veja o [FUTURE-DRIVERS.md](https://github.com/MatheusFerreiraS/OpenNR-OptiScaler/blob/dlss-neural-rendering/FUTURE-DRIVERS.md) (em inglês). No Linux, o RADV do Mesa: veja
   [OpenNR no Linux](https://github.com/MatheusFerreiraS/OpenNR-OptiScaler/blob/dlss-neural-rendering/docs/LINUX.pt-BR.md).
 - **Jogo**: um jogo D3D12 ou Vulkan com DLSS Super Resolution (Vulkan só pelo OptiScaler do OpenNR, experimental).
 - **Arquivo da NVIDIA**: `nvngx_dlss.dll` 310.5.3 ou mais novo, para K, L e M (310.2.1 e 310.3.0 só têm o K; 310.1 e
@@ -129,7 +138,7 @@ histórico, opções padrão:
 - Os kernels são shaders de computação GLSL nossos, compilados para SPIR-V. Rodam no próprio dispositivo D3D12 do jogo
   e são gravados na command list do jogo. Num jogo Vulkan rodam no próprio dispositivo Vulkan do jogo (o OptiScaler
   acrescenta o que eles precisam quando o jogo o cria) e são gravados no command buffer do jogo; ali as entradas e a
-  saída sempre são copiadas, cerca de 0,05 ms a mais por quadro em 1080p Quality numa RX 9070 XT.
+  saída são lidas e escritas no lugar quando as imagens do jogo permitem, e copiadas quando não.
 - Os kernels leem direto as texturas de cor, profundidade e movimento do jogo quando o formato permite (cor RGBA16F ou
   R11G11B10F; profundidade R32F, D32F, D32S8 ou R16F; movimento RG16F, RG32F ou RGBA16F). Os outros formatos (cor de 8 e
   10 bits, profundidade D24 ou de 16 bits, UNORM e SNORM de 16 bits, RGB32F, RGB10A2 de faixa estendida, cor de 5 e 4
@@ -150,7 +159,11 @@ histórico, opções padrão:
 
 ## Como compilar
 
-Precisa do Visual Studio 2026 (MSVC), CMake 3.24 ou mais novo e o Vulkan SDK (pelo `glslangValidator` e pelo `dxc`).
+O [BUILDING.md](BUILDING.md) tem todas as opções, os outros conjuntos de kernels e os testes. O [DEVELOPMENT.md](DEVELOPMENT.md) explica o
+código, para quem quiser continuar o projeto. Os dois estão em inglês.
+
+Precisa do Visual Studio 2026 (MSVC), CMake 3.24 ou mais novo, Python 3 e o Vulkan SDK (pelo `glslangValidator`, pelo `dxc` e
+pelo `spirv-opt`).
 
 ```
 cmake -S runtime -B out/rt/build -G "Visual Studio 18 2026" -A x64
@@ -165,9 +178,9 @@ grava `stage\opensr-gfx11\`, e os da RX 6000 de um terceiro com `-DOSR_RDNA2=ON`
 
 - Só D3D12 e Vulkan. Jogos D3D11 não são suportados. Nos jogos Vulkan o dispositivo é preparado quando o jogo o cria:
   o OpenSR só aparece num jogo Vulkan aberto com o OptiScaler já instalado, e `[OpenSR] Enabled=true` é necessário em
-  jogos cuja instância Vulkan é mais antiga que 1.3. O Vulkan é experimental: no Red Dead Redemption 2, o único jogo
-  testado, a imagem saiu certa, mas o OpenSR levou várias vezes o tempo do D3D12, e a causa ainda não é conhecida. O
-  OpenNR Installer só oferece o OpenSR em jogos D3D12.
+  jogos cuja instância Vulkan é mais antiga que 1.3. O Vulkan é experimental, e o Red Dead Redemption 2 é o
+  único jogo testado. Até a 0.1.5 ele levava ali várias vezes o tempo do D3D12, porque o driver da AMD compila de outro
+  jeito para alguns jogos, pelo nome; as versões mais novas compilam os kernels à parte disso. O OpenNR Installer só oferece o OpenSR em jogos D3D12.
 - O OpenSR não é usado quando a resolução de render é maior que a de saída.
 - RX 6000: só o preset K; o L e o M são lentos demais nela.
 - Linux: só a RX 9070 XT foi testada.
